@@ -1,0 +1,17 @@
+[project]
+name = "minimum-esmfold2"
+version = "0.1.0"
+description = "Minimal Hugging Face-compatible ESMFold2-Fast implementation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "torch",
+    "transformers @ git+https://github.com/Biohub/transformers.git@3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf",
+]
+
+[tool.setuptools]
+packages = ["minimum_esmfold2"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
