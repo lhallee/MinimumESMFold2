@@ -7,7 +7,7 @@ from transformers.modeling_utils import PreTrainedModel
 from minimum_esmfold2 import (
     ESMFold2Config,
     ESMFold2Model,
-    modeling_esmfold2,
+    esmc,
     prepare_protein_features,
     register_with_transformers,
 )
@@ -112,9 +112,9 @@ def test_from_pretrained_defaults_esmc_precision_to_fp8(monkeypatch):
 
 
 def _runtime_supports_fp8_esmc() -> bool:
-    if not torch.cuda.is_available() or not modeling_esmfold2.TE_AVAILABLE:
+    if not torch.cuda.is_available() or not esmc.TE_AVAILABLE:
         return False
-    return torch.cuda.get_device_capability(0) >= modeling_esmfold2._MIN_FP8_CUDA_CAPABILITY
+    return torch.cuda.get_device_capability(0) >= esmc._MIN_FP8_CUDA_CAPABILITY
 
 
 @pytest.mark.skipif(

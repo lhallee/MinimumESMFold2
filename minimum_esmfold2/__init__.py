@@ -1,6 +1,6 @@
 """Minimal Hugging Face-compatible ESMFold2-Fast implementation."""
 
-from .configuration_esmfold2 import ESMFold2Config
+from .configs import ESMFold2Config
 from .modeling_esmfold2 import ESMFold2Model
 from .protein_features import prepare_protein_features
 

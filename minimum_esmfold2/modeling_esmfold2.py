@@ -16,80 +16,42 @@ single-sequence path used by ``biohub/ESMFold2-Fast``.
 """
 
 import math
-from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-try:
-    import transformer_engine.pytorch as te  # type: ignore[import]
-    from transformer_engine.common.recipe import (  # type: ignore[import]
-        DelayedScaling,
-        Format,
-    )
-
-    TE_AVAILABLE = True
-except ImportError:
-    te = None  # type: ignore[assignment]
-    DelayedScaling = None  # type: ignore[assignment]
-    Format = None  # type: ignore[assignment]
-    TE_AVAILABLE = False
-
 from transformers.modeling_utils import PreTrainedModel
-from .configuration_esmfold2 import ESMFold2Config
-from .modeling_blocks import (
+
+from .configs import ESMFold2Config
+from .constants import (
     CHAR_VOCAB_SIZE,
+    CONFIDENCE_EPS,
     MAX_ATOMIC_NUMBER,
+    NONPOLYMER_ID,
     NUM_RES_TYPES,
+)
+from .esmc import (
+    convert_te_modules_to_fp8_inplace,
+    lm_precision_context,
+    validate_esmc_fp8_runtime,
+)
+from .blocks import (
     DiffusionStructureHead,
     FoldingTrunk,
     InputsEmbedder,
     LanguageModelShim,
     ResIdxAsymIdSymIdEntityIdEncoding,
     RowAttentionPooling,
-    SwiGLUMLP,
+    compute_lm_hidden_states,
+)
+from .utils import (
     _categorical_mean,
     _compute_intra_token_idx,
-    compute_lm_hidden_states,
     gather_rep_atom_coords,
     gather_token_to_atom,
 )
-
-_EPS = 1e-6
-_NONPOLYMER_ID = 4
-
-# Default for the triangle / OPM / pair-transition L^2 ops. Caps peak memory
-# so L ~= 2k folds on an 80 GB GPU (~76 GB peak at chunk=128 for L=1438;
-# chunk=64 leaves headroom for the largest foldbench targets). Override via
-# ``model.set_chunk_size(...)``; pass None to disable chunking (faster for
-# short L but OOM-prone past ~600).
-_DEFAULT_CHUNK_SIZE = 64
-_MIN_FP8_CUDA_CAPABILITY = (9, 0)
-
-
-class PairTransition(nn.Module):
-    """LayerNorm + SwiGLU feed-forward residual block on the pair representation."""
-
-    def __init__(self, d_model: int, expansion_ratio: int = 4) -> None:
-        super().__init__()
-        self.norm = nn.LayerNorm(d_model)
-        self.ffn = SwiGLUMLP(d_model, expansion_ratio=expansion_ratio, bias=False)
-        self._chunk_size: int | None = _DEFAULT_CHUNK_SIZE
-
-    def set_chunk_size(self, chunk_size: int | None) -> None:
-        self._chunk_size = chunk_size
-
-    def forward(self, x: Tensor) -> Tensor:
-        if self._chunk_size is None or x.shape[1] <= self._chunk_size:
-            return self.ffn(self.norm(x))
-        out: list[Tensor] = []
-        for s in range(0, x.shape[1], self._chunk_size):
-            e = min(s + self._chunk_size, x.shape[1])
-            sl = x[:, s:e]
-            out.append(self.ffn(self.norm(sl)))
-        return torch.cat(out, dim=1)
 
 
 class ConfidenceHead(nn.Module):
@@ -216,9 +178,8 @@ class ConfidenceHead(nn.Module):
 
         pair_mask = mask[:, :, None].float() * mask[:, None, :].float()
 
-        # FoldingTrunk handles the bf16 cast internally during inference so
-        # each block's fused trimul engages. In-place residual avoids an
-        # extra fp32 pair allocation.
+        # Confidence refinement is L^2-heavy; BF16 autocast keeps the pair
+        # trunk memory bounded while the residual is accumulated in FP32.
         with torch.amp.autocast("cuda", enabled=pair.is_cuda, dtype=torch.bfloat16):
             pair_delta = self.folding_trunk(pair, pair_attention_mask=pair_mask)
         pair.add_(pair_delta.float())
@@ -246,12 +207,12 @@ class ConfidenceHead(nn.Module):
         plddt = plddt_sum / atom_count.clamp(min=1e-6)
 
         complex_plddt = (plddt_per_atom * atom_mask_f).sum(dim=-1) / (
-            atom_mask_f.sum(dim=-1) + _EPS
+            atom_mask_f.sum(dim=-1) + CONFIDENCE_EPS
         )
 
         expanded_type = self._repeat_batch(mol_type, num_diffusion_samples)
         expanded_asym = self._repeat_batch(asym_id, num_diffusion_samples)
-        is_ligand = (expanded_type == _NONPOLYMER_ID).float()
+        is_ligand = (expanded_type == NONPOLYMER_ID).float()
         inter_chain = (
             expanded_asym.unsqueeze(-1) != expanded_asym.unsqueeze(-2)
         ).float()
@@ -269,7 +230,7 @@ class ConfidenceHead(nn.Module):
         ).squeeze(-1)
         atom_iplddt_w = atom_mask_f * iplddt_weight_atoms
         complex_iplddt = (plddt_per_atom * atom_iplddt_w).sum(dim=-1) / (
-            atom_iplddt_w.sum(dim=-1) + _EPS
+            atom_iplddt_w.sum(dim=-1) + CONFIDENCE_EPS
         )
 
         plddt_ca = plddt_per_atom.gather(1, rep_idx_m)
@@ -302,7 +263,7 @@ class ConfidenceHead(nn.Module):
 
         pair_mask_2d = mask_f.unsqueeze(-1) * mask_f.unsqueeze(-2)
         ptm_per_row = (tm_expected * pair_mask_2d).sum(dim=-1) / (
-            pair_mask_2d.sum(dim=-1) + _EPS
+            pair_mask_2d.sum(dim=-1) + CONFIDENCE_EPS
         )
         ptm = ptm_per_row.max(dim=-1).values
 
@@ -310,7 +271,7 @@ class ConfidenceHead(nn.Module):
             expanded_asym.unsqueeze(-1) != expanded_asym.unsqueeze(-2)
         ).float() * pair_mask_2d
         iptm_per_row = (tm_expected * inter_chain_mask).sum(dim=-1) / (
-            inter_chain_mask.sum(dim=-1) + _EPS
+            inter_chain_mask.sum(dim=-1) + CONFIDENCE_EPS
         )
         iptm = iptm_per_row.max(dim=-1).values
 
@@ -326,7 +287,7 @@ class ConfidenceHead(nn.Module):
             for c2 in range(n_chains):
                 chain_c2 = (expanded_asym == c2).float() * mask_f
                 pair_m = chain_c1.unsqueeze(-1) * chain_c2.unsqueeze(-2)
-                denom = pair_m.sum(dim=(-1, -2)) + _EPS
+                denom = pair_m.sum(dim=(-1, -2)) + CONFIDENCE_EPS
                 pair_chains_iptm[:, c1, c2] = (tm_expected * pair_m).sum(
                     dim=(-1, -2)
                 ) / denom
@@ -353,176 +314,6 @@ def _inverse_softplus(value: float) -> float:
     return value + math.log(-math.expm1(-value))
 
 
-def _convert_te_modules_to_fp8_inplace(module: nn.Module) -> None:
-    """Re-init each TE module via quantized_model_init so weights live as fp8.
-
-    Must be called inside torch.no_grad(); covers nn.Linear, te.Linear,
-    te.LayerNormLinear, te.LayerNormMLP. The last two hold 99% of ESMC weight.
-    """
-    if not TE_AVAILABLE:
-        raise RuntimeError("transformer_engine is not available; cannot use fp8.")
-    from transformer_engine.pytorch import quantized_model_init  # type: ignore[import]
-
-    def _walk(mod: nn.Module) -> None:
-        for name, child in list(mod.named_children()):
-            replaced = False
-            if isinstance(child, nn.Linear):
-                in_f, out_f = child.in_features, child.out_features
-                has_bias = child.bias is not None
-                device = child.weight.device
-                dtype = child.weight.dtype
-                w = child.weight.data
-                b = child.bias.data if has_bias else None
-                setattr(mod, name, nn.Identity())
-                del child
-                torch.cuda.empty_cache()
-                with quantized_model_init(enabled=True):
-                    new_mod = te.Linear(  # type: ignore[union-attr]
-                        in_f, out_f, bias=has_bias, params_dtype=dtype
-                    ).to(device)
-                new_mod.weight.quantize_(w)  # type: ignore[attr-defined,operator]
-                if has_bias:
-                    assert b is not None
-                    new_mod.bias.data.copy_(b)  # type: ignore[union-attr]
-                del w, b
-                replaced = True
-            elif isinstance(child, te.Linear):  # type: ignore[union-attr]
-                # te.Linear with bf16 weight is re-initialized inside
-                # quantized_model_init for fp8.
-                in_f, out_f = child.in_features, child.out_features
-                has_bias = child.bias is not None
-                device = child.weight.device
-                dtype = (
-                    child.weight.dtype
-                    if not hasattr(child.weight, "_data")
-                    else torch.bfloat16
-                )
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
-                setattr(mod, name, nn.Identity())
-                del child
-                torch.cuda.empty_cache()
-                with quantized_model_init(enabled=True):
-                    new_mod = te.Linear(  # type: ignore[union-attr]
-                        in_f,
-                        out_f,
-                        bias=has_bias,
-                        params_dtype=dtype,  # type: ignore[arg-type]
-                    ).to(device)  # type: ignore[arg-type]
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
-            elif (
-                hasattr(te, "LayerNormLinear") and isinstance(child, te.LayerNormLinear)  # type: ignore[union-attr]
-            ):
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
-                hidden_size = child.in_features
-                out_features = child.out_features
-                has_bias = child.use_bias
-                device = next(child.parameters()).device
-                setattr(mod, name, nn.Identity())
-                del child
-                torch.cuda.empty_cache()
-                with quantized_model_init(enabled=True):
-                    new_mod = te.LayerNormLinear(  # type: ignore[union-attr]
-                        hidden_size,
-                        out_features,
-                        bias=has_bias,
-                        params_dtype=torch.bfloat16,
-                    ).to(device)
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
-            elif (
-                hasattr(te, "LayerNormMLP") and isinstance(child, te.LayerNormMLP)  # type: ignore[union-attr]
-            ):
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
-                fc1_weight: Tensor = child.fc1_weight  # type: ignore[attr-defined]
-                hidden_size = int(fc1_weight.shape[1])
-                # fc1 packed as (2*ffn_hidden_size, hidden_size) for swiglu.
-                ffn_hidden_size = int(fc1_weight.shape[0]) // 2
-                has_bias = (
-                    getattr(child, "fc1_bias", None) is not None
-                    and child.fc1_bias is not None  # type: ignore[attr-defined]
-                )
-                device = fc1_weight.device
-                setattr(mod, name, nn.Identity())
-                del child
-                torch.cuda.empty_cache()
-                with quantized_model_init(enabled=True):
-                    new_mod = te.LayerNormMLP(  # type: ignore[union-attr]
-                        hidden_size=hidden_size,
-                        ffn_hidden_size=ffn_hidden_size,
-                        bias=has_bias,
-                        activation="swiglu",
-                        params_dtype=torch.bfloat16,
-                    ).to(device)  # type: ignore[arg-type]
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
-
-            if replaced:
-                # Freeze via .eval()+.requires_grad_(False); per-param ops would unwrap Float8Tensor.
-                new_mod.eval().requires_grad_(False)
-                setattr(mod, name, new_mod)
-                torch.cuda.empty_cache()
-            else:
-                _walk(child)
-
-    _walk(module)
-    torch.cuda.empty_cache()
-
-
-def _cuda_device_label(device: torch.device) -> str:
-    if device.type != "cuda":
-        return str(device)
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    return f"{torch.cuda.get_device_name(device_index)} (cuda:{device_index})"
-
-
-def _validate_esmc_fp8_runtime(device: torch.device) -> None:
-    """Fail before loading ESMC if paper-style FP8 inference is unavailable."""
-    if device.type != "cuda":
-        raise RuntimeError(
-            "ESMC FP8 inference requires loading the model on a CUDA device. "
-            "Pass esmc_device='cuda' to from_pretrained, or move the model to "
-            "CUDA and call load_esmc(..., precision='fp8')."
-        )
-    if not TE_AVAILABLE:
-        raise RuntimeError(
-            "ESMC FP8 inference requires transformer_engine. Install "
-            "transformer-engine[pytorch] on FP8-capable hardware."
-        )
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    capability = torch.cuda.get_device_capability(device_index)
-    if capability < _MIN_FP8_CUDA_CAPABILITY:
-        raise RuntimeError(
-            "ESMC FP8 inference requires an FP8-capable Hopper/H100-class CUDA "
-            f"GPU. Current device is {_cuda_device_label(device)} with compute "
-            f"capability {capability[0]}.{capability[1]}."
-        )
-
-
-@contextmanager
-def _lm_precision_context(fp8: bool):
-    """bf16 autocast (+ optional TE fp8 autocast) around the LM forward.
-
-    te.autocast keeps te.Linear outputs bf16 instead of the fp32 default
-    (~425 MB at L=1024 in the hidden-state cache).
-    """
-    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        if fp8 and TE_AVAILABLE:
-            fp8_recipe = DelayedScaling(  # type: ignore[misc]
-                fp8_format=Format.HYBRID,  # type: ignore[union-attr]
-                amax_history_len=1,
-                amax_compute_algo="most_recent",
-            )
-            with te.autocast(enabled=True, recipe=fp8_recipe):  # type: ignore[union-attr]
-                yield
-        else:
-            yield
-
-
 class ESMFold2Model(PreTrainedModel):
     """ESMFold2-Fast all-atom structure prediction with an ESMC PLM backbone.
 
@@ -544,8 +335,8 @@ class ESMFold2Model(PreTrainedModel):
     * ``model.set_chunk_size(int|None)``: caps L^2 ops (triangle / OPM /
       pair transition) at this token-axis chunk. Default 64 fits
       L ~= 2k on an 80 GB GPU. Pass ``None`` for faster inference at L<600.
-    * ``model.set_kernel_backend(None | "fused" | "cuequivariance")``:
-      select kernel backend (None = reference path).
+    * ``model.set_kernel_backend(None)``: kept for API compatibility. The
+      minimal runtime uses PyTorch attention/feed-forward paths only.
     """
 
     config_class = ESMFold2Config
@@ -636,7 +427,7 @@ class ESMFold2Model(PreTrainedModel):
                 f"precision must be one of {list(dtype_map)}, got {precision!r}"
             )
         if precision == "fp8":
-            _validate_esmc_fp8_runtime(self.device)
+            validate_esmc_fp8_runtime(self.device)
         dtype = dtype_map[precision]
 
         from transformers.models.esmc.modeling_esmc import ESMCModel
@@ -651,7 +442,7 @@ class ESMFold2Model(PreTrainedModel):
 
         if precision == "fp8":
             with torch.no_grad():
-                _convert_te_modules_to_fp8_inplace(esmc)
+                convert_te_modules_to_fp8_inplace(esmc)
             self._esmc_fp8 = True
         else:
             self._esmc_fp8 = False
@@ -684,12 +475,11 @@ class ESMFold2Model(PreTrainedModel):
         return model
 
     def set_kernel_backend(self, backend: str | None) -> None:
-        """Select kernel backend.
+        """Validate the reference-only backend and propagate to submodules.
 
         Args:
-            backend: ``None`` (reference path), ``"fused"`` (vendored Triton
-                kernels), or ``"cuequivariance"`` (cuequivariance kernels
-                where applicable; vanilla python fallback otherwise).
+            backend: must be ``None``. Optional accelerator-specific paths are
+                intentionally not part of this minimal implementation.
         """
         self.folding_trunk.set_kernel_backend(backend)
         if self.lm_encoder is not None:
@@ -704,8 +494,7 @@ class ESMFold2Model(PreTrainedModel):
         """Compile L^2-heavy blocks.
 
         ``mode='fixed_seqlen'`` recompiles per L; ``'dynamic_seqlen'``
-        compiles once. This does not stack with the optional Triton kernels;
-        call ``set_kernel_backend(None)`` before compiling.
+        compiles once.
         """
         import torch._dynamo
 
@@ -754,7 +543,7 @@ class ESMFold2Model(PreTrainedModel):
         assert self._esmc is not None
         # fp8 TE kernels require prod(shape[:-1]) % 8 == 0.
         pad_to = 8 if self._esmc_fp8 else None
-        with _lm_precision_context(self._esmc_fp8):
+        with lm_precision_context(self._esmc_fp8):
             return compute_lm_hidden_states(
                 self._esmc,
                 input_ids,

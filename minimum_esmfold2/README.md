@@ -20,6 +20,11 @@ FP8 ESMC inference requires an FP8-capable Hopper/H100-class GPU and
 TransformerEngine. Unsupported runtimes fail fast instead of falling back to
 bf16.
 
+On Linux/CUDA with PyTorch flex attention available, atom-wise local attention
+uses compiled flex attention by default. Other runtimes use PyTorch SDPA. The
+pair-biased folding attention remains on the readable SDPA-style path because
+the learned pair bias is an additive score term.
+
 Reference parity tests are opt-in because they download released checkpoints:
 
 ```bash
