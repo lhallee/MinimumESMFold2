@@ -61,14 +61,20 @@ class ConfidenceHead(nn.Module):
 
     def __init__(self, config: "ESMFold2Config") -> None:
         super().__init__()
-        ch = config.confidence_head
+        confidence_config = config.confidence_head
         d_single = config.d_single
         d_pair = config.d_pair
         d_inputs = config.inputs.d_inputs
 
-        boundaries = torch.linspace(ch.min_dist, ch.max_dist, ch.distogram_bins - 1)
+        boundaries = torch.linspace(
+            confidence_config.min_dist,
+            confidence_config.max_dist,
+            confidence_config.distogram_bins - 1,
+        )  # (n_distogram_bins - 1,)
         self.register_buffer("boundaries", boundaries)
-        self.dist_bin_pairwise_embed = nn.Embedding(ch.distogram_bins, d_pair)
+        self.dist_bin_pairwise_embed = nn.Embedding(
+            confidence_config.distogram_bins, d_pair
+        )
 
         self.s_norm = nn.LayerNorm(d_single)
         self.s_inputs_to_single = nn.Linear(d_inputs, d_single, bias=False)
@@ -85,26 +91,32 @@ class ConfidenceHead(nn.Module):
             d_pair=d_pair, d_single=d_single
         )
 
-        pf = ch.folding_trunk
+        trunk_config = confidence_config.folding_trunk
         self.folding_trunk = FoldingTrunk(
-            n_layers=pf.n_layers, d_pair=d_pair, expansion_ratio=4
+            n_layers=trunk_config.n_layers, d_pair=d_pair, expansion_ratio=4
         )
 
-        # Heads.
         self.plddt_ln = nn.LayerNorm(d_single)
         max_atoms_per_token = 23
         self.plddt_weight = nn.Parameter(
-            torch.zeros(max_atoms_per_token, d_single, ch.num_plddt_bins)
+            torch.zeros(
+                max_atoms_per_token,
+                d_single,
+                confidence_config.num_plddt_bins,
+            )
         )
 
         self.pae_ln = nn.LayerNorm(d_pair)
-        self.pae_head = nn.Linear(d_pair, ch.num_pae_bins, bias=False)
+        self.pae_head = nn.Linear(
+            d_pair, confidence_config.num_pae_bins, bias=False
+        )
 
         self.pde_ln = nn.LayerNorm(d_pair)
-        self.pde_head = nn.Linear(d_pair, ch.num_pde_bins, bias=False)
+        self.pde_head = nn.Linear(
+            d_pair, confidence_config.num_pde_bins, bias=False
+        )
 
         self.resolved_ln = nn.LayerNorm(d_single)
-        # 2 = resolved logits ([unresolved, resolved]).
         self.resolved_weight = nn.Parameter(
             torch.zeros(max_atoms_per_token, d_single, 2)
         )
@@ -117,6 +129,7 @@ class ConfidenceHead(nn.Module):
 
     @staticmethod
     def _repeat_batch(x: Tensor, num_diffusion_samples: int) -> Tensor:
+        """Expand ``(b, ...)`` to ``(b * m, ...)`` over diffusion samples."""
         return (
             x
             if num_diffusion_samples == 1
@@ -125,9 +138,12 @@ class ConfidenceHead(nn.Module):
 
     @staticmethod
     def _flatten_sample_axis(x: Tensor) -> Tensor:
+        """Flatten coordinates from ``(b, m, a, 3)`` to ``(b * m, a, 3)``."""
         if x.ndim == 4:
-            b, mult, n, c = x.shape
-            return x.reshape(b * mult, n, c)
+            batch_size, sample_count, atom_count, coordinate_dim = x.shape
+            return x.reshape(
+                batch_size * sample_count, atom_count, coordinate_dim
+            )
         return x
 
     def forward(
@@ -145,152 +161,238 @@ class ConfidenceHead(nn.Module):
         relative_position_encoding: Tensor | None = None,
         token_bonds_encoding: Tensor | None = None,
     ) -> dict[str, Tensor]:
-        s_inputs_normed = self.s_inputs_norm(s_inputs)
+        # s_inputs: (b, l, d_inputs); z: (b, l, l, d_pair)
+        # x_pred: (b, m, a, 3) or (b * m, a, 3)
+        # distogram_atom_idx/token_attention_mask/asym_id/mol_type: (b, l)
+        # atom_to_token/atom_attention_mask: (b, a)
+        normalized_inputs = self.s_inputs_norm(s_inputs)  # (b, l, d_inputs)
 
-        z_base = self.z_norm(z)
+        z_base = self.z_norm(z)  # (b, l, l, d_pair)
         if relative_position_encoding is not None:
-            z_base = z_base + relative_position_encoding
+            z_base = z_base + relative_position_encoding  # (b, l, l, d_pair)
         if token_bonds_encoding is not None:
-            z_base = z_base + token_bonds_encoding
-        z_base = z_base + self.s_to_z(s_inputs_normed).unsqueeze(2)
-        z_base = z_base + self.s_to_z_transpose(s_inputs_normed).unsqueeze(1)
+            z_base = z_base + token_bonds_encoding  # (b, l, l, d_pair)
+        z_base = z_base + self.s_to_z(normalized_inputs).unsqueeze(
+            2
+        )  # (b, l, l, d_pair)
+        z_base = z_base + self.s_to_z_transpose(normalized_inputs).unsqueeze(
+            1
+        )  # (b, l, l, d_pair)
         z_base = z_base + self.s_to_z_prod_out(
-            self.s_to_z_prod_in1(s_inputs_normed)[:, :, None, :]
-            * self.s_to_z_prod_in2(s_inputs_normed)[:, None, :, :]
-        )
+            self.s_to_z_prod_in1(normalized_inputs)[:, :, None, :]
+            * self.s_to_z_prod_in2(normalized_inputs)[:, None, :, :]
+        )  # (b, l, l, d_pair)
 
-        pair = self._repeat_batch(z_base, num_diffusion_samples)
-        x_pred_flat = self._flatten_sample_axis(x_pred)
-        atom_to_token_m = self._repeat_batch(atom_to_token, num_diffusion_samples)
-        atom_mask_m = self._repeat_batch(atom_attention_mask, num_diffusion_samples)
-        rep_idx_m = self._repeat_batch(distogram_atom_idx, num_diffusion_samples).long()
-        mask = self._repeat_batch(token_attention_mask, num_diffusion_samples)
-        Bm = pair.shape[0]
+        pair = self._repeat_batch(
+            z_base, num_diffusion_samples
+        )  # (b * m, l, l, d_pair)
+        flattened_coords = self._flatten_sample_axis(x_pred)  # (b * m, a, 3)
+        expanded_atom_to_token = self._repeat_batch(
+            atom_to_token, num_diffusion_samples
+        )  # (b * m, a)
+        expanded_atom_mask = self._repeat_batch(
+            atom_attention_mask, num_diffusion_samples
+        )  # (b * m, a)
+        expanded_rep_atom_index = self._repeat_batch(
+            distogram_atom_idx, num_diffusion_samples
+        ).long()  # (b * m, l)
+        expanded_token_mask = self._repeat_batch(
+            token_attention_mask, num_diffusion_samples
+        )  # (b * m, l)
+        expanded_batch_size = pair.shape[0]
 
-        rep_coords = gather_rep_atom_coords(x_pred_flat, rep_idx_m)
+        rep_coords = gather_rep_atom_coords(
+            flattened_coords, expanded_rep_atom_index
+        )  # (b * m, l, 3)
         rep_distances = torch.cdist(
             rep_coords, rep_coords, compute_mode="donot_use_mm_for_euclid_dist"
-        )
+        )  # (b * m, l, l)
         distogram_bins = (
             (rep_distances.unsqueeze(-1) > self.boundaries).sum(dim=-1).long()
-        )
-        pair = pair + self.dist_bin_pairwise_embed(distogram_bins)
+        )  # (b * m, l, l)
+        pair = pair + self.dist_bin_pairwise_embed(
+            distogram_bins
+        )  # (b * m, l, l, d_pair)
 
-        pair_mask = mask[:, :, None].float() * mask[:, None, :].float()
+        pair_mask = (
+            expanded_token_mask[:, :, None].float()
+            * expanded_token_mask[:, None, :].float()
+        )  # (b * m, l, l)
 
-        # Confidence refinement is L^2-heavy; BF16 autocast keeps the pair
-        # trunk memory bounded while the residual is accumulated in FP32.
+        # Keep the pair residual in FP32 while refining the quadratic trunk in BF16.
         with torch.amp.autocast("cuda", enabled=pair.is_cuda, dtype=torch.bfloat16):
-            pair_delta = self.folding_trunk(pair, pair_attention_mask=pair_mask)
-        pair.add_(pair_delta.float())
+            pair_delta = self.folding_trunk(
+                pair, pair_attention_mask=pair_mask
+            )  # (b * m, l, l, d_pair)
+        pair.add_(pair_delta.float())  # (b * m, l, l, d_pair)
         del pair_delta
-        single = self.row_attention_pooling(pair, mask)
+        single = self.row_attention_pooling(
+            pair, expanded_token_mask
+        )  # (b * m, l, d_single)
 
-        atom_mask_f = atom_mask_m.float()
-        s_at_atoms = gather_token_to_atom(single, atom_to_token_m)
-        s_at_atoms_ln = self.plddt_ln(s_at_atoms)
+        atom_mask_float = expanded_atom_mask.float()  # (b * m, a)
+        atom_single = gather_token_to_atom(
+            single, expanded_atom_to_token
+        )  # (b * m, a, d_single)
+        normalized_atom_single = self.plddt_ln(atom_single)  # (b * m, a, d_single)
 
-        intra_idx = _compute_intra_token_idx(atom_to_token_m)
-        intra_idx = intra_idx.clamp(max=self.plddt_weight.shape[0] - 1)
-        w_plddt = self.plddt_weight[intra_idx]
-        plddt_logits = torch.einsum("...c,...cb->...b", s_at_atoms_ln, w_plddt)
-        plddt_per_atom = _categorical_mean(plddt_logits, start=0.0, end=1.0)
+        intra_token_index = _compute_intra_token_idx(
+            expanded_atom_to_token
+        )  # (b * m, a)
+        intra_token_index = intra_token_index.clamp(
+            max=self.plddt_weight.shape[0] - 1
+        )  # (b * m, a)
+        plddt_weights = self.plddt_weight[
+            intra_token_index
+        ]  # (b * m, a, d_single, n_plddt_bins)
+        plddt_logits = torch.einsum(
+            "...c,...cb->...b", normalized_atom_single, plddt_weights
+        )  # (b * m, a, n_plddt_bins)
+        plddt_per_atom = _categorical_mean(
+            plddt_logits, start=0.0, end=1.0
+        )  # (b * m, a)
 
-        L = single.shape[1]
-        plddt_sum = torch.zeros(Bm, L, device=single.device, dtype=plddt_per_atom.dtype)
+        token_count = single.shape[1]
+        plddt_sum = torch.zeros(
+            expanded_batch_size,
+            token_count,
+            device=single.device,
+            dtype=plddt_per_atom.dtype,
+        )  # (b * m, l)
         atom_count = torch.zeros(
-            Bm, L, device=single.device, dtype=plddt_per_atom.dtype
+            expanded_batch_size,
+            token_count,
+            device=single.device,
+            dtype=plddt_per_atom.dtype,
+        )  # (b * m, l)
+        typed_atom_mask = atom_mask_float.to(plddt_per_atom.dtype)  # (b * m, a)
+        plddt_sum.scatter_add_(
+            1, expanded_atom_to_token, plddt_per_atom * typed_atom_mask
         )
-        atom_mask_t = atom_mask_f.to(plddt_per_atom.dtype)
-        plddt_sum.scatter_add_(1, atom_to_token_m, plddt_per_atom * atom_mask_t)
-        atom_count.scatter_add_(1, atom_to_token_m, atom_mask_t)
-        plddt = plddt_sum / atom_count.clamp(min=1e-6)
+        atom_count.scatter_add_(1, expanded_atom_to_token, typed_atom_mask)
+        plddt = plddt_sum / atom_count.clamp(min=1e-6)  # (b * m, l)
 
-        complex_plddt = (plddt_per_atom * atom_mask_f).sum(dim=-1) / (
-            atom_mask_f.sum(dim=-1) + CONFIDENCE_EPS
-        )
+        complex_plddt = (plddt_per_atom * atom_mask_float).sum(dim=-1) / (
+            atom_mask_float.sum(dim=-1) + CONFIDENCE_EPS
+        )  # (b * m,)
 
-        expanded_type = self._repeat_batch(mol_type, num_diffusion_samples)
-        expanded_asym = self._repeat_batch(asym_id, num_diffusion_samples)
-        is_ligand = (expanded_type == NONPOLYMER_ID).float()
+        expanded_mol_type = self._repeat_batch(
+            mol_type, num_diffusion_samples
+        )  # (b * m, l)
+        expanded_asym_id = self._repeat_batch(
+            asym_id, num_diffusion_samples
+        )  # (b * m, l)
+        is_ligand = (expanded_mol_type == NONPOLYMER_ID).float()  # (b * m, l)
         inter_chain = (
-            expanded_asym.unsqueeze(-1) != expanded_asym.unsqueeze(-2)
-        ).float()
-        near_contact = (rep_distances < 8).float()
+            expanded_asym_id.unsqueeze(-1) != expanded_asym_id.unsqueeze(-2)
+        ).float()  # (b * m, l, l)
+        near_contact = (rep_distances < 8).float()  # (b * m, l, l)
         interface_per_token = (
             near_contact * inter_chain * (1.0 - is_ligand).unsqueeze(-1)
-        ).amax(dim=-1)
+        ).amax(dim=-1)  # (b * m, l)
         iplddt_weight = torch.where(
             is_ligand.bool(),
             torch.full_like(interface_per_token, 2.0),
             interface_per_token,
-        )
+        )  # (b * m, l)
         iplddt_weight_atoms = gather_token_to_atom(
-            iplddt_weight.unsqueeze(-1), atom_to_token_m
-        ).squeeze(-1)
-        atom_iplddt_w = atom_mask_f * iplddt_weight_atoms
-        complex_iplddt = (plddt_per_atom * atom_iplddt_w).sum(dim=-1) / (
-            atom_iplddt_w.sum(dim=-1) + CONFIDENCE_EPS
-        )
+            iplddt_weight.unsqueeze(-1), expanded_atom_to_token
+        ).squeeze(-1)  # (b * m, a)
+        atom_iplddt_weight = (
+            atom_mask_float * iplddt_weight_atoms
+        )  # (b * m, a)
+        complex_iplddt = (plddt_per_atom * atom_iplddt_weight).sum(dim=-1) / (
+            atom_iplddt_weight.sum(dim=-1) + CONFIDENCE_EPS
+        )  # (b * m,)
 
-        plddt_ca = plddt_per_atom.gather(1, rep_idx_m)
+        plddt_ca = plddt_per_atom.gather(
+            1, expanded_rep_atom_index
+        )  # (b * m, l)
 
-        # PAE
-        pae_logits = self.pae_head(self.pae_ln(pair))
-        pae = _categorical_mean(pae_logits, start=0.0, end=32.0).detach()
+        pae_logits = self.pae_head(
+            self.pae_ln(pair)
+        )  # (b * m, l, l, n_pae_bins)
+        pae = _categorical_mean(
+            pae_logits, start=0.0, end=32.0
+        ).detach()  # (b * m, l, l)
 
-        # PDE
-        pde_logits = self.pde_head(self.pde_ln(pair))
-        pde = _categorical_mean(pde_logits, start=0.0, end=32.0).detach()
+        pde_logits = self.pde_head(
+            self.pde_ln(pair)
+        )  # (b * m, l, l, n_pde_bins)
+        pde = _categorical_mean(
+            pde_logits, start=0.0, end=32.0
+        ).detach()  # (b * m, l, l)
 
-        # Resolved (per-atom binary).
-        s_at_atoms_res = self.resolved_ln(s_at_atoms)
-        w_res = self.resolved_weight[intra_idx]
-        resolved_logits = torch.einsum("...c,...cb->...b", s_at_atoms_res, w_res)
+        resolved_atom_single = self.resolved_ln(atom_single)  # (b * m, a, d_single)
+        resolved_weights = self.resolved_weight[
+            intra_token_index
+        ]  # (b * m, a, d_single, 2)
+        resolved_logits = torch.einsum(
+            "...c,...cb->...b", resolved_atom_single, resolved_weights
+        )  # (b * m, a, 2)
 
-        # pTM / ipTM from pae_logits.
         n_bins = pae_logits.shape[-1]
         bin_width = 32.0 / n_bins
         bin_centers = torch.arange(
             0.5 * bin_width, 32.0, bin_width, device=pae_logits.device
-        )
-        mask_f = mask.float()
-        N_res = mask_f.sum(dim=-1, keepdim=True)
-        d0 = 1.24 * (N_res.clamp(min=19) - 15) ** (1 / 3) - 1.8
-        tm_per_bin = 1 / (1 + (bin_centers / d0) ** 2)
-        pae_probs = F.softmax(pae_logits, dim=-1)
-        tm_expected = (pae_probs * tm_per_bin[:, None, None, :]).sum(dim=-1)
+        )  # (n_pae_bins,)
+        token_mask_float = expanded_token_mask.float()  # (b * m, l)
+        residue_count = token_mask_float.sum(dim=-1, keepdim=True)  # (b * m, 1)
+        d0 = 1.24 * (residue_count.clamp(min=19) - 15) ** (1 / 3) - 1.8  # (b * m, 1)
+        tm_per_bin = 1 / (1 + (bin_centers / d0) ** 2)  # (b * m, n_pae_bins)
+        pae_probs = F.softmax(pae_logits, dim=-1)  # (b * m, l, l, n_pae_bins)
+        tm_expected = (
+            pae_probs * tm_per_bin[:, None, None, :]
+        ).sum(dim=-1)  # (b * m, l, l)
 
-        pair_mask_2d = mask_f.unsqueeze(-1) * mask_f.unsqueeze(-2)
+        pair_mask_2d = token_mask_float.unsqueeze(-1) * token_mask_float.unsqueeze(
+            -2
+        )  # (b * m, l, l)
         ptm_per_row = (tm_expected * pair_mask_2d).sum(dim=-1) / (
             pair_mask_2d.sum(dim=-1) + CONFIDENCE_EPS
-        )
-        ptm = ptm_per_row.max(dim=-1).values
+        )  # (b * m, l)
+        ptm = ptm_per_row.max(dim=-1).values  # (b * m,)
 
         inter_chain_mask = (
-            expanded_asym.unsqueeze(-1) != expanded_asym.unsqueeze(-2)
-        ).float() * pair_mask_2d
+            expanded_asym_id.unsqueeze(-1) != expanded_asym_id.unsqueeze(-2)
+        ).float() * pair_mask_2d  # (b * m, l, l)
         iptm_per_row = (tm_expected * inter_chain_mask).sum(dim=-1) / (
             inter_chain_mask.sum(dim=-1) + CONFIDENCE_EPS
-        )
-        iptm = iptm_per_row.max(dim=-1).values
+        )  # (b * m, l)
+        iptm = iptm_per_row.max(dim=-1).values  # (b * m,)
 
-        max_chain_id = int(expanded_asym.max().item()) if Bm > 0 else 0
-        n_chains = max_chain_id + 1
-        pair_chains_iptm = torch.zeros(
-            Bm, n_chains, n_chains, device=tm_expected.device, dtype=tm_expected.dtype
+        max_chain_id = (
+            int(expanded_asym_id.max().item()) if expanded_batch_size > 0 else 0
         )
-        for c1 in range(n_chains):
-            chain_c1 = (expanded_asym == c1).float() * mask_f
-            if chain_c1.sum() == 0:
+        chain_count = max_chain_id + 1
+        pair_chains_iptm = torch.zeros(
+            expanded_batch_size,
+            chain_count,
+            chain_count,
+            device=tm_expected.device,
+            dtype=tm_expected.dtype,
+        )  # (b * m, k, k)
+        for first_chain_index in range(chain_count):
+            first_chain_mask = (
+                (expanded_asym_id == first_chain_index).float() * token_mask_float
+            )  # (b * m, l)
+            if first_chain_mask.sum() == 0:
                 continue
-            for c2 in range(n_chains):
-                chain_c2 = (expanded_asym == c2).float() * mask_f
-                pair_m = chain_c1.unsqueeze(-1) * chain_c2.unsqueeze(-2)
-                denom = pair_m.sum(dim=(-1, -2)) + CONFIDENCE_EPS
-                pair_chains_iptm[:, c1, c2] = (tm_expected * pair_m).sum(
-                    dim=(-1, -2)
-                ) / denom
+            for second_chain_index in range(chain_count):
+                second_chain_mask = (
+                    (expanded_asym_id == second_chain_index).float()
+                    * token_mask_float
+                )  # (b * m, l)
+                chain_pair_mask = first_chain_mask.unsqueeze(
+                    -1
+                ) * second_chain_mask.unsqueeze(-2)  # (b * m, l, l)
+                chain_pair_count = (
+                    chain_pair_mask.sum(dim=(-1, -2)) + CONFIDENCE_EPS
+                )  # (b * m,)
+                pair_chains_iptm[:, first_chain_index, second_chain_index] = (
+                    (tm_expected * chain_pair_mask).sum(dim=(-1, -2))
+                    / chain_pair_count
+                )
 
         return {
             "plddt_logits": plddt_logits,
@@ -371,11 +473,11 @@ class ESMFold2Model(PreTrainedModel):
             d_z=d_pair, d_model=config.lm_d_model, num_layers=config.lm_num_layers
         )
         self._esmc: nn.Module | None = None
-        self._esmc_fp8: bool = False  # set by load_esmc(fp8=True)
+        self._esmc_fp8: bool = False
 
-        pf = config.folding_trunk
+        trunk_config = config.folding_trunk
         self.folding_trunk = FoldingTrunk(
-            n_layers=pf.n_layers, d_pair=d_pair, expansion_ratio=4
+            n_layers=trunk_config.n_layers, d_pair=d_pair, expansion_ratio=4
         )
         if config.lm_encoder.enabled:
             self.lm_encoder: FoldingTrunk | None = FoldingTrunk(
@@ -400,7 +502,6 @@ class ESMFold2Model(PreTrainedModel):
             n_layers=config.parcae.coda_n_layers, d_pair=d_pair, expansion_ratio=4
         )
 
-        # Heads --------------------------------------------------------------
         self.structure_head = DiffusionStructureHead(config)
         self.distogram_head = nn.Linear(
             d_pair, config.structure_head.distogram_bins, bias=True
@@ -430,15 +531,15 @@ class ESMFold2Model(PreTrainedModel):
             validate_esmc_fp8_runtime(self.device)
         dtype = dtype_map[precision]
 
-        from transformers.models.esmc.modeling_esmc import ESMCModel
+        from .modeling_esmc import ESMCModel
 
         esmc = (
             ESMCModel.from_pretrained(esmc_model_path)
             .to(device=self.device, dtype=dtype)
             .eval()
         )
-        for p in esmc.parameters():
-            p.requires_grad_(False)
+        for parameter in esmc.parameters():
+            parameter.requires_grad_(False)
 
         if precision == "fp8":
             with torch.no_grad():
@@ -453,7 +554,6 @@ class ESMFold2Model(PreTrainedModel):
     def from_pretrained(
         cls, pretrained_model_name_or_path, *args, load_esmc: bool = True, **kwargs
     ):
-        # Pop ESMC-only knobs before forwarding kwargs to config/model loading.
         esmc_precision = kwargs.pop("esmc_precision", "fp8")
         esmc_device = kwargs.pop("esmc_device", None)
         if cls is ESMFold2Model and "config" not in kwargs:
@@ -500,12 +600,12 @@ class ESMFold2Model(PreTrainedModel):
 
         torch._dynamo.config.cache_size_limit = 512  # type: ignore[attr-defined]
         torch._dynamo.config.accumulated_cache_size_limit = 512  # type: ignore[attr-defined]
-        # capture_scalar_outputs avoids graph breaks at .item() in atom-attention path.
+        # The atom-attention path reads scalar tensor values.
         torch._dynamo.config.capture_scalar_outputs = True  # type: ignore[attr-defined]
 
         if dynamic is None:
             dynamic = mode == "dynamic_seqlen"
-        kwargs: dict = {"dynamic": dynamic}
+        kwargs: dict[str, bool] = {"dynamic": dynamic}
 
         from .modeling_blocks import (
             DiffusionModule,
@@ -540,9 +640,9 @@ class ESMFold2Model(PreTrainedModel):
         mol_type: Tensor,
         tok_mask: Tensor,
     ) -> Tensor:
+        # input_ids/asym_id/residue_index/mol_type/tok_mask: (b, l)
         assert self._esmc is not None
-        # fp8 TE kernels require prod(shape[:-1]) % 8 == 0.
-        pad_to = 8 if self._esmc_fp8 else None
+        fp8_pad_multiple = 8 if self._esmc_fp8 else None
         with lm_precision_context(self._esmc_fp8):
             return compute_lm_hidden_states(
                 self._esmc,
@@ -551,20 +651,23 @@ class ESMFold2Model(PreTrainedModel):
                 residue_index,
                 mol_type,
                 tok_mask,
-                pad_to_multiple=pad_to,
-            )
+                pad_to_multiple=fp8_pad_multiple,
+            )  # (b, l, n_lm_layers + 1, d_lm)
 
     def _discretized_dynamics(self) -> tuple[Tensor, Tensor]:
-        delta = F.softplus(self.parcae_log_delta)
-        a = torch.exp(-delta * torch.exp(self.parcae_log_a))
-        b = delta[:, None] * self.parcae_b_cont
-        return a, b
+        delta = F.softplus(self.parcae_log_delta)  # (d_pair,)
+        decay = torch.exp(-delta * torch.exp(self.parcae_log_a))  # (d_pair,)
+        input_matrix = delta[:, None] * self.parcae_b_cont  # (d_pair, d_pair)
+        return decay, input_matrix
 
     def _init_pair_state(self, ref: Tensor) -> Tensor:
+        # ref: (b, l, l, d_pair)
         std = math.sqrt(2.0 / (5.0 * ref.shape[-1]))
-        state = torch.empty_like(ref, dtype=torch.float32)
-        nn.init.trunc_normal_(state, mean=0.0, std=std, a=-3 * std, b=3 * std)
-        return state.to(dtype=ref.dtype)
+        pair_state = torch.empty_like(ref, dtype=torch.float32)  # (b, l, l, d_pair)
+        nn.init.trunc_normal_(
+            pair_state, mean=0.0, std=std, a=-3 * std, b=3 * std
+        )
+        return pair_state.to(dtype=ref.dtype)  # (b, l, l, d_pair)
 
     def _run_one_loop(
         self,
@@ -576,43 +679,53 @@ class ESMFold2Model(PreTrainedModel):
         b_mat: Tensor,
         total_steps: int,
     ) -> Tensor:
-        # Helper method (not inline) so per-iter locals free on return.
-        # Otherwise ~2 GB L^2 x c_z can leak into distogram/sample scope.
-        # training=True forces dropout under eval(), matching the per-loop
-        # dropout strategy used at train time.
-        lm_cfg = self.config.lm_encoder
-        _per_loop_lm_dropout = (
+        # z/z_init/lm_z: (b, l, l, d_pair); pair_mask: (b, l, l)
+        # a: (1, 1, 1, d_pair); b_mat: (d_pair, d_pair)
+        lm_config = self.config.lm_encoder
+        apply_per_loop_lm_dropout = (
             lm_z is not None
-            and getattr(lm_cfg, "per_loop_lm_dropout", False)
-            and getattr(lm_cfg, "lm_dropout", 0.0) > 0.0
+            and getattr(lm_config, "per_loop_lm_dropout", False)
+            and getattr(lm_config, "lm_dropout", 0.0) > 0.0
         )
-        _lm_dropout_p = getattr(lm_cfg, "lm_dropout", 0.0)
+        lm_dropout_probability = getattr(lm_config, "lm_dropout", 0.0)
 
         for _ in range(total_steps):
-            if _per_loop_lm_dropout:
-                assert lm_z is not None  # narrowed by _per_loop_lm_dropout
-                lm_z_i: Tensor | None = F.dropout(lm_z, p=_lm_dropout_p, training=True)
+            if apply_per_loop_lm_dropout:
+                assert lm_z is not None
+                loop_lm_z: Tensor | None = F.dropout(
+                    lm_z, p=lm_dropout_probability, training=True
+                )  # (b, l, l, d_pair)
             else:
-                lm_z_i = lm_z
+                loop_lm_z = lm_z
 
             refined_lm_z: Tensor | None = None
-            if lm_z_i is not None and self.lm_encoder is not None:
+            if loop_lm_z is not None and self.lm_encoder is not None:
                 refined_lm_z = self.lm_encoder(
-                    lm_z_i.to(z_init.dtype), pair_attention_mask=pair_mask
-                )
+                    loop_lm_z.to(z_init.dtype), pair_attention_mask=pair_mask
+                )  # (b, l, l, d_pair)
 
-            z_inject_pair = z_init
-            if lm_z_i is not None and self.lm_encoder is None:
-                z_inject_pair = z_inject_pair + lm_z_i.to(z_inject_pair.dtype)
+            pair_injection = z_init
+            if loop_lm_z is not None and self.lm_encoder is None:
+                pair_injection = pair_injection + loop_lm_z.to(
+                    pair_injection.dtype
+                )  # (b, l, l, d_pair)
 
             if refined_lm_z is not None:
-                z_inject_pair = z_inject_pair + refined_lm_z.to(z_inject_pair.dtype)
+                pair_injection = pair_injection + refined_lm_z.to(
+                    pair_injection.dtype
+                )  # (b, l, l, d_pair)
 
-            injected_pair = self.parcae_input_norm(z_inject_pair)
-            z = a * z + F.linear(injected_pair.to(z.dtype), b_mat)
-            z = self.folding_trunk(z, pair_attention_mask=pair_mask)
+            normalized_injection = self.parcae_input_norm(
+                pair_injection
+            )  # (b, l, l, d_pair)
+            z = a * z + F.linear(
+                normalized_injection.to(z.dtype), b_mat
+            )  # (b, l, l, d_pair)
+            z = self.folding_trunk(
+                z, pair_attention_mask=pair_mask
+            )  # (b, l, l, d_pair)
 
-        return z
+        return z  # (b, l, l, d_pair)
 
     @torch.inference_mode()
     def forward(
@@ -644,9 +757,12 @@ class ESMFold2Model(PreTrainedModel):
         num_sampling_steps: int | None = None,
         **kwargs,
     ) -> dict[str, Tensor]:
-        tok_mask = token_attention_mask
-        atm_mask = atom_attention_mask
-        disto_idx = distogram_atom_idx
+        # Token tensors are (b, l); atom tensors use atom axis a.
+        # token_bonds: (b, l, l, 1); ref_pos: (b, a, 3)
+        # ref_atom_name_chars: (b, a, 4); msa: (b, s, l)
+        token_mask = token_attention_mask  # (b, l)
+        atom_mask = atom_attention_mask  # (b, a)
+        representative_atom_index = distogram_atom_idx  # (b, l)
 
         n_loops: int = num_loops if num_loops is not None else self.config.num_loops
         n_samples: int = (
@@ -657,60 +773,71 @@ class ESMFold2Model(PreTrainedModel):
         total_steps = max(1, n_loops + 1)
 
         if res_type.dim() == 2:
-            res_type_oh = F.one_hot(res_type.long(), num_classes=NUM_RES_TYPES).float()
-            res_type_oh = res_type_oh * tok_mask.unsqueeze(-1).float()
+            residue_type_features = F.one_hot(
+                res_type.long(), num_classes=NUM_RES_TYPES
+            ).float()  # (b, l, r)
+            residue_type_features = (
+                residue_type_features * token_mask.unsqueeze(-1).float()
+            )  # (b, l, r)
         else:
-            res_type_oh = res_type.float()
+            residue_type_features = res_type.float()  # (b, l, r)
 
         if msa is not None:
-            msa_oh_profile = F.one_hot(msa.long(), num_classes=NUM_RES_TYPES).float()
+            msa_profile = F.one_hot(
+                msa.long(), num_classes=NUM_RES_TYPES
+            ).float()  # (b, s, l, r)
             if msa_attention_mask is not None:
-                mask_f = msa_attention_mask.float().unsqueeze(-1)
-                msa_oh_profile = msa_oh_profile * mask_f
-                valid_seq_count = msa_attention_mask.float().sum(dim=1).clamp(min=1)
-                profile = msa_oh_profile.sum(dim=1) / valid_seq_count.unsqueeze(-1)
+                msa_mask = msa_attention_mask.float().unsqueeze(-1)  # (b, s, l, 1)
+                msa_profile = msa_profile * msa_mask  # (b, s, l, r)
+                valid_sequence_count = (
+                    msa_attention_mask.float().sum(dim=1).clamp(min=1)
+                )  # (b, l)
+                profile = msa_profile.sum(dim=1) / valid_sequence_count.unsqueeze(
+                    -1
+                )  # (b, l, r)
             else:
-                profile = msa_oh_profile.mean(dim=1)
+                profile = msa_profile.mean(dim=1)  # (b, l, r)
         else:
-            profile = res_type_oh
+            profile = residue_type_features
 
         if deletion_mean is None:
             deletion_mean = torch.zeros(
                 res_type.shape[0], res_type.shape[1], device=res_type.device
-            )
+            )  # (b, l)
 
-        ref_element_oh = F.one_hot(
+        ref_element_features = F.one_hot(
             ref_element.long(), num_classes=MAX_ATOMIC_NUMBER
-        ).float()
-        ref_atom_name_chars_oh = F.one_hot(
+        ).float()  # (b, a, e)
+        ref_atom_name_features = F.one_hot(
             ref_atom_name_chars.long(), num_classes=CHAR_VOCAB_SIZE
-        ).float()
-        # Bias-free downstream Linears require zeroed padding.
-        atm_mask_f = atm_mask.float()
-        ref_element_oh = ref_element_oh * atm_mask_f.unsqueeze(-1)
-        ref_atom_name_chars_oh = ref_atom_name_chars_oh * atm_mask_f.unsqueeze(
+        ).float()  # (b, a, 4, c)
+        atom_mask_float = atom_mask.float()  # (b, a)
+        ref_element_features = (
+            ref_element_features * atom_mask_float.unsqueeze(-1)
+        )  # (b, a, e)
+        ref_atom_name_features = ref_atom_name_features * atom_mask_float.unsqueeze(
             -1
-        ).unsqueeze(-1)
-        atom_to_token = atom_to_token * atm_mask.long()
+        ).unsqueeze(-1)  # (b, a, 4, c)
+        atom_to_token = atom_to_token * atom_mask.long()  # (b, a)
 
         use_amp = ref_pos.device.type == "cuda"
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
             x_inputs = self.inputs_embedder(
-                aatype=res_type_oh,
+                aatype=residue_type_features,
                 profile=profile.float(),
                 deletion_mean=deletion_mean.float(),
                 ref_pos=ref_pos,
-                atom_attention_mask=atm_mask,
+                atom_attention_mask=atom_mask,
                 ref_space_uid=ref_space_uid,
                 ref_charge=ref_charge,
-                ref_element=ref_element_oh,
-                ref_atom_name_chars=ref_atom_name_chars_oh,
+                ref_element=ref_element_features,
+                ref_atom_name_chars=ref_atom_name_features,
                 atom_to_token=atom_to_token,
-            )
+            )  # (b, l, d_inputs)
 
             z_init = self.z_init_1(x_inputs).unsqueeze(2) + self.z_init_2(
                 x_inputs
-            ).unsqueeze(1)
+            ).unsqueeze(1)  # (b, l, l, d_pair)
 
             relative_position_encoding = self.rel_pos(
                 residue_index=residue_index,
@@ -718,9 +845,13 @@ class ESMFold2Model(PreTrainedModel):
                 sym_id=sym_id,
                 entity_id=entity_id,
                 token_index=token_index,
-            )
-            token_bonds_encoding = self.token_bonds(token_bonds.float())
-            z_init = z_init + relative_position_encoding + token_bonds_encoding
+            )  # (b, l, l, d_pair)
+            token_bonds_encoding = self.token_bonds(
+                token_bonds.float()
+            )  # (b, l, l, d_pair)
+            z_init = (
+                z_init + relative_position_encoding + token_bonds_encoding
+            )  # (b, l, l, d_pair)
 
             if (
                 lm_hidden_states is None
@@ -728,38 +859,49 @@ class ESMFold2Model(PreTrainedModel):
                 and self._esmc is not None
             ):
                 lm_hidden_states = self._compute_lm_hidden_states(
-                    input_ids, asym_id, residue_index, mol_type, tok_mask
-                )
+                    input_ids, asym_id, residue_index, mol_type, token_mask
+                )  # (b, l, n_lm_layers + 1, d_lm)
             lm_z: Tensor | None = None
             if lm_hidden_states is not None:
-                lm_z = self.language_model(lm_hidden_states.detach())
+                lm_z = self.language_model(
+                    lm_hidden_states.detach()
+                )  # (b, l, l, d_pair)
             del lm_hidden_states
 
-            pair_mask = tok_mask[:, :, None].float() * tok_mask[:, None, :].float()
+            pair_mask = (
+                token_mask[:, :, None].float() * token_mask[:, None, :].float()
+            )  # (b, l, l)
 
-            z = self._init_pair_state(z_init)
+            z = self._init_pair_state(z_init)  # (b, l, l, d_pair)
 
-            a, b = self._discretized_dynamics()
-            a = a.view(1, 1, 1, -1).to(device=z.device, dtype=z.dtype)
-            b_mat = b.to(device=z.device, dtype=z.dtype)
+            decay, input_matrix = self._discretized_dynamics()
+            decay = decay.view(1, 1, 1, -1).to(
+                device=z.device, dtype=z.dtype
+            )  # (1, 1, 1, d_pair)
+            input_matrix = input_matrix.to(
+                device=z.device, dtype=z.dtype
+            )  # (d_pair, d_pair)
 
-            # Method call (not inline loop) frees per-iter L^2 x c_z locals.
             z = self._run_one_loop(
                 z=z,
                 z_init=z_init,
                 lm_z=lm_z,
                 pair_mask=pair_mask,
-                a=a,
-                b_mat=b_mat,
+                a=decay,
+                b_mat=input_matrix,
                 total_steps=total_steps,
-            )
-            del z_init, lm_z, a, b_mat
+            )  # (b, l, l, d_pair)
+            del z_init, lm_z, decay, input_matrix
 
-            z = self.parcae_readout(z)
-            z = self.parcae_coda(z, pair_attention_mask=pair_mask)
+            z = self.parcae_readout(z)  # (b, l, l, d_pair)
+            z = self.parcae_coda(
+                z, pair_attention_mask=pair_mask
+            )  # (b, l, l, d_pair)
 
-            z = z.float()
-        distogram_logits = self.distogram_head(z + z.transpose(-2, -3))
+            z = z.float()  # (b, l, l, d_pair)
+        distogram_logits = self.distogram_head(
+            z + z.transpose(-2, -3)
+        )  # (b, l, l, n_distogram_bins)
 
         structure_output = self.structure_head.sample(
             z_trunk=z,
@@ -768,9 +910,9 @@ class ESMFold2Model(PreTrainedModel):
             relative_position_encoding=relative_position_encoding,
             ref_pos=ref_pos,
             ref_charge=ref_charge,
-            ref_mask=atm_mask,
-            ref_element=ref_element_oh,
-            ref_atom_name_chars=ref_atom_name_chars_oh,
+            ref_mask=atom_mask,
+            ref_element=ref_element_features,
+            ref_atom_name_chars=ref_atom_name_features,
             ref_space_uid=ref_space_uid,
             tok_idx=atom_to_token,
             asym_id=asym_id,
@@ -778,14 +920,16 @@ class ESMFold2Model(PreTrainedModel):
             entity_id=entity_id,
             token_index=token_index,
             sym_id=sym_id,
-            token_attention_mask=tok_mask,
+            token_attention_mask=token_mask,
             num_diffusion_samples=n_samples,
             num_sampling_steps=num_sampling_steps,
             return_atom_repr=False,
             denoising_early_exit_rmsd=None,
         )
 
-        sample_coords = structure_output["sample_atom_coords"]
+        sample_coords = structure_output[
+            "sample_atom_coords"
+        ]  # (b * n_samples, a, 3)
         assert sample_coords is not None
         output: dict[str, Tensor] = {"distogram_logits": distogram_logits}
         output["sample_atom_coords"] = sample_coords
@@ -794,10 +938,10 @@ class ESMFold2Model(PreTrainedModel):
             s_inputs=x_inputs.detach(),
             z=z.detach().float(),
             x_pred=sample_coords.detach(),
-            distogram_atom_idx=disto_idx,
-            token_attention_mask=tok_mask,
+            distogram_atom_idx=representative_atom_index,
+            token_attention_mask=token_mask,
             atom_to_token=atom_to_token,
-            atom_attention_mask=atm_mask,
+            atom_attention_mask=atom_mask,
             asym_id=asym_id,
             mol_type=mol_type,
             num_diffusion_samples=n_samples,
@@ -806,14 +950,18 @@ class ESMFold2Model(PreTrainedModel):
         )
         output.update(confidence_output)
         output["atom_pad_mask"] = (
-            atm_mask.unsqueeze(0) if atm_mask.dim() == 1 else atm_mask
-        )
+            atom_mask.unsqueeze(0) if atom_mask.dim() == 1 else atom_mask
+        )  # (b, a)
         output["residue_index"] = residue_index
         output["entity_id"] = entity_id
         return output
 
     @torch.no_grad()
-    def infer_protein(self, seq: str, **forward_kwargs) -> dict:
+    def infer_protein(
+        self,
+        seq: str,
+        **forward_kwargs: object,
+    ) -> dict[str, Tensor]:
         from .protein_features import (
             OUTPUT_TO_PDB_FEATURE_KEYS,
             prepare_protein_features,
@@ -826,11 +974,15 @@ class ESMFold2Model(PreTrainedModel):
             output[key] = features[key]
         return output
 
-    def infer_protein_as_pdb(self, seq: str, **forward_kwargs) -> str:
+    def infer_protein_as_pdb(
+        self,
+        seq: str,
+        **forward_kwargs: object,
+    ) -> str:
         return self.output_to_pdb(self.infer_protein(seq, **forward_kwargs))
 
     @staticmethod
-    def output_to_pdb(output: dict) -> str:
+    def output_to_pdb(output: dict[str, Tensor]) -> str:
         from .protein_features import output_to_pdb as _output_to_pdb
 
         return _output_to_pdb(output)

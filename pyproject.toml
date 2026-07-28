@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "minimum-esmfold2"
 version = "0.1.0"
@@ -6,8 +10,15 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
-    "torch",
-    "transformers @ git+https://github.com/Biohub/transformers.git@3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf",
+    "safetensors",
+    "torch>=2.2",
+    "transformers>=4.57.6,<4.58",
+]
+
+[project.optional-dependencies]
+test = [
+    "packaging",
+    "pytest",
 ]
 
 [tool.setuptools]

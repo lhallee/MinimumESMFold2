@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from .attention import AttentionPairBias
+from .attention import AttentionPairBias, InferenceCache
 from .configs import ESMFold2Config
 from .feedforward import ConditionedTransitionBlock, FourierEmbedding, TransitionLayer
 from .utils import _seed_context, gather_rep_atom_coords
@@ -69,21 +69,23 @@ class DiffusionTransformer(nn.Module):
         num_diffusion_samples: int = 1,
         return_intermediates: bool = False,
     ) -> tuple[Tensor, list[Tensor]]:
+        # a: (b, n, d_token); z: (b, n, n, d_pair)
         intermediates: list[Tensor] = []
-        x = a
+        token_states = a
         for attn, transition in zip(self.attn_blocks, self.transition_blocks):
-            x = x + attn(
-                x,
+            token_states = token_states + attn(
+                token_states,
                 s,
                 z,
                 beta,
                 attention_mask=attention_mask,
                 num_diffusion_samples=num_diffusion_samples,
             )
-            x = x + transition(x, s)
+            token_states = token_states + transition(token_states, s)
             if return_intermediates:
-                intermediates.append(x)
-        return x, intermediates
+                intermediates.append(token_states)
+        return token_states, intermediates
+
 
 class DiffusionConditioning(nn.Module):
     """Conditions pair and single representations on noise timestep."""
@@ -134,18 +136,20 @@ class DiffusionConditioning(nn.Module):
         relative_position_encoding: Tensor,
         sigma_data: float | None = None,
         num_diffusion_samples: int = 1,
-        inference_cache: dict[str, Tensor] | None = None,
+        inference_cache: InferenceCache | None = None,
     ) -> tuple[Tensor, Tensor]:
         sigma = self.sigma_data if sigma_data is None else float(sigma_data)
         base_batch = z_trunk.shape[0]
         target_batch = base_batch * num_diffusion_samples
 
-        # z conditioning, cached across diffusion steps and independent of t_hat.
+        # Pair conditioning is invariant across diffusion steps.
         if inference_cache is not None and "z" in inference_cache:
             z = inference_cache["z"]
         else:
-            z_rel = relative_position_encoding.to(dtype=torch.float32)
-            z = torch.cat([z_trunk.to(dtype=torch.float32), z_rel], dim=-1)
+            relative_encoding_f32 = relative_position_encoding.to(dtype=torch.float32)
+            z = torch.cat(
+                [z_trunk.to(dtype=torch.float32), relative_encoding_f32], dim=-1
+            )
             z = self.z_proj(self.z_input_norm(z))
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 for block in self.z_transitions:
@@ -153,28 +157,31 @@ class DiffusionConditioning(nn.Module):
             if inference_cache is not None:
                 inference_cache["z"] = z
 
-        # s conditioning
-        s_inputs_eff = s_inputs
-        if s_inputs_eff.shape[0] != target_batch:
-            s_inputs_eff = s_inputs_eff.repeat_interleave(num_diffusion_samples, 0)
+        expanded_s_inputs = s_inputs
+        if expanded_s_inputs.shape[0] != target_batch:
+            expanded_s_inputs = expanded_s_inputs.repeat_interleave(
+                num_diffusion_samples, 0
+            )
 
-        s = self.s_proj(self.s_input_norm(s_inputs_eff.to(dtype=torch.float32)))
+        s = self.s_proj(
+            self.s_input_norm(expanded_s_inputs.to(dtype=torch.float32))
+        )
 
-        # Noise embedding
         t = torch.as_tensor(t_hat, dtype=torch.float32, device=s.device).reshape(-1)
         if t.numel() == 1:
             t = t.expand(target_batch)
         elif t.shape[0] != target_batch:
             t = t.repeat_interleave(num_diffusion_samples, 0)
         t_noise = 0.25 * torch.log((t / sigma).clamp(min=1e-20))
-        n = self.fourier(t_noise)
-        n = self.noise_proj(self.noise_norm(n))
-        s = s + n.unsqueeze(1)
+        noise_embedding = self.fourier(t_noise)
+        noise_embedding = self.noise_proj(self.noise_norm(noise_embedding))
+        s = s + noise_embedding.unsqueeze(1)
 
         for block in self.s_transitions:
             s = s + block(s)
 
         return s, z
+
 
 class DiffusionModule(nn.Module):
     """Diffusion denoising module for structure prediction."""
@@ -212,7 +219,6 @@ class DiffusionModule(nn.Module):
             transition_multiplier=transition_multiplier,
         )
 
-        # Atom encoder (structure_prediction=True, with coords_linear)
         self.atom_encoder = ESMFold2AtomEncoder(
             d_atom=c_atom,
             d_token=c_token,
@@ -227,7 +233,6 @@ class DiffusionModule(nn.Module):
             uid_rope_base_frequency=uid_rope_base_frequency,
         )
 
-        # Atom decoder
         self.atom_decoder = ESMFold2AtomDecoder(
             d_atom=c_atom,
             d_token=c_token,
@@ -244,7 +249,6 @@ class DiffusionModule(nn.Module):
         self.s_to_token = nn.Linear(c_token, c_token, bias=False)
         nn.init.zeros_(self.s_to_token.weight)
 
-        # Token transformer (DiffusionTransformer with pair bias)
         self.token_transformer = DiffusionTransformer(
             d_model=c_token,
             d_pair=c_z,
@@ -286,17 +290,17 @@ class DiffusionModule(nn.Module):
         num_diffusion_samples: int = 1,
         return_token_repr: bool = False,
         return_atom_repr: bool = False,
-        inference_cache: dict[str, Tensor] | None = None,
+        inference_cache: InferenceCache | None = None,
     ) -> dict[str, Tensor | None]:
-        bsz = x_noisy.shape[0]
+        # x_noisy: (b, n_atom, 3)
+        batch_size = x_noisy.shape[0]
         sigma = self.sigma_data if sigma_data is None else float(sigma_data)
         t = torch.as_tensor(t_hat, dtype=torch.float32, device=x_noisy.device).reshape(
             -1
         )
         if t.numel() == 1:
-            t = t.expand(bsz)
+            t = t.expand(batch_size)
 
-        # Step 1: conditioning (pair z is cached across diffusion steps)
         s, z = self.conditioning(
             t_hat=t,
             s_inputs=s_inputs,
@@ -308,12 +312,10 @@ class DiffusionModule(nn.Module):
             inference_cache=inference_cache,
         )
 
-        # Step 2: normalize noisy coords
-        denom = torch.sqrt(t * t + sigma * sigma)
-        r_noisy = x_noisy / denom[:, None, None]
+        coordinate_scale = torch.sqrt(t * t + sigma * sigma)
+        normalized_noisy_coords = x_noisy / coordinate_scale[:, None, None]
 
-        # Step 3: atom encoder
-        a, q_skip, c_skip, p_skip, enc_intermediates = self.atom_encoder(
+        token_states, q_skip, c_skip, p_skip, encoder_intermediates = self.atom_encoder(
             ref_pos=ref_pos,
             atom_attention_mask=ref_mask,
             ref_space_uid=ref_space_uid,
@@ -321,19 +323,17 @@ class DiffusionModule(nn.Module):
             ref_element=ref_element,
             ref_atom_name_chars=ref_atom_name_chars,
             atom_to_token=tok_idx,
-            r_l=r_noisy,
+            r_l=normalized_noisy_coords,
             s_i=s_trunk,
             num_diffusion_samples=num_diffusion_samples,
             return_intermediates=return_atom_repr,
             inference_cache=inference_cache,
         )
 
-        # Step 4: add conditioned s
-        a = a + self.s_to_token(self.s_step_norm(s))
+        token_states = token_states + self.s_to_token(self.s_step_norm(s))
 
-        # Step 5: token transformer
-        a, _ = self.token_transformer(
-            a,
+        token_states, _ = self.token_transformer(
+            token_states,
             s,
             z,
             beta=0.0,
@@ -341,12 +341,10 @@ class DiffusionModule(nn.Module):
             num_diffusion_samples=num_diffusion_samples,
         )
 
-        # Step 6: token norm
-        a = self.token_norm(a)
+        token_states = self.token_norm(token_states)
 
-        # Step 7: atom decoder
-        r_update, dec_intermediates = self.atom_decoder(
-            a_i=a,
+        coordinate_update, decoder_intermediates = self.atom_decoder(
+            a_i=token_states,
             q_l=q_skip,
             c_l=c_skip,
             p_lm=p_skip,
@@ -356,63 +354,63 @@ class DiffusionModule(nn.Module):
             return_intermediates=return_atom_repr,
         )
 
-        # Step 8: compute denoised output
         sigma2 = sigma * sigma
         t2 = t * t
-        out = (sigma2 / (sigma2 + t2))[:, None, None] * x_noisy
-        out = out + ((sigma * t) / torch.sqrt(sigma2 + t2))[:, None, None] * r_update
+        denoised_coords = (sigma2 / (sigma2 + t2))[:, None, None] * x_noisy
+        denoised_coords = denoised_coords + (
+            (sigma * t) / torch.sqrt(sigma2 + t2)
+        )[:, None, None] * coordinate_update
 
-        # Collect atom intermediates from encoder + decoder
         atom_intermediates: Tensor | None = None
         if return_atom_repr:
-            all_ints = enc_intermediates + dec_intermediates
-            if all_ints:
-                atom_intermediates = torch.stack(all_ints, dim=2)
+            all_intermediates = encoder_intermediates + decoder_intermediates
+            if all_intermediates:
+                atom_intermediates = torch.stack(all_intermediates, dim=2)
 
         return {
-            "x_denoised": out,
-            "token_repr": a if return_token_repr else None,
+            "x_denoised": denoised_coords,
+            "token_repr": token_states if return_token_repr else None,
             "atom_intermediates": atom_intermediates,
         }
 
+
 class DiffusionStructureHead(nn.Module):
-    """Wrapper around DiffusionModule with diffusion sampling."""
+    """Run the structure denoiser and its inference-time sampler."""
 
     def __init__(self, config: ESMFold2Config) -> None:
         super().__init__()
-        dm = config.structure_head.diffusion_module
-        swa_cfg = config.inputs.atom_encoder
-        sh = config.structure_head
+        diffusion_config = config.structure_head.diffusion_module
+        atom_config = config.inputs.atom_encoder
+        structure_config = config.structure_head
 
         self.diffusion_module = DiffusionModule(
-            c_atom=dm.c_atom,
-            c_token=dm.c_token,
-            c_z=dm.c_z,
-            c_s_inputs=dm.c_s_inputs,
-            sigma_data=dm.sigma_data,
-            fourier_dim=dm.fourier_dim,
-            atom_num_blocks=dm.atom_num_blocks,
-            atom_num_heads=dm.atom_num_heads,
-            token_num_blocks=dm.token_num_blocks,
-            token_num_heads=dm.token_num_heads,
-            transition_multiplier=dm.transition_multiplier,
-            swa_window_size=swa_cfg.swa_window_size,
-            spatial_rope_base_frequency=swa_cfg.spatial_rope_base_frequency,
-            n_spatial_rope_pairs_per_axis=swa_cfg.n_spatial_rope_pairs_per_axis,
-            n_uid_rope_pairs=swa_cfg.n_uid_rope_pairs,
-            uid_rope_base_frequency=swa_cfg.uid_rope_base_frequency,
+            c_atom=diffusion_config.c_atom,
+            c_token=diffusion_config.c_token,
+            c_z=diffusion_config.c_z,
+            c_s_inputs=diffusion_config.c_s_inputs,
+            sigma_data=diffusion_config.sigma_data,
+            fourier_dim=diffusion_config.fourier_dim,
+            atom_num_blocks=diffusion_config.atom_num_blocks,
+            atom_num_heads=diffusion_config.atom_num_heads,
+            token_num_blocks=diffusion_config.token_num_blocks,
+            token_num_heads=diffusion_config.token_num_heads,
+            transition_multiplier=diffusion_config.transition_multiplier,
+            swa_window_size=atom_config.swa_window_size,
+            spatial_rope_base_frequency=atom_config.spatial_rope_base_frequency,
+            n_spatial_rope_pairs_per_axis=atom_config.n_spatial_rope_pairs_per_axis,
+            n_uid_rope_pairs=atom_config.n_uid_rope_pairs,
+            uid_rope_base_frequency=atom_config.uid_rope_base_frequency,
         )
 
-        # Sampling hyperparameters
-        self.sigma_data = dm.sigma_data
-        self.gamma_0 = sh.gamma_0
-        self.gamma_min = sh.gamma_min
-        self.noise_scale = sh.noise_scale
-        self.step_scale = sh.step_scale
-        self.inference_s_max = sh.inference_s_max
-        self.inference_s_min = sh.inference_s_min
-        self.inference_p = sh.inference_p
-        self.inference_num_steps = sh.inference_num_steps
+        self.sigma_data = diffusion_config.sigma_data
+        self.gamma_0 = structure_config.gamma_0
+        self.gamma_min = structure_config.gamma_min
+        self.noise_scale = structure_config.noise_scale
+        self.step_scale = structure_config.step_scale
+        self.inference_s_max = structure_config.inference_s_max
+        self.inference_s_min = structure_config.inference_s_min
+        self.inference_p = structure_config.inference_p
+        self.inference_num_steps = structure_config.inference_num_steps
 
     def set_kernel_backend(self, backend: str | None) -> None:
         self.diffusion_module.set_kernel_backend(backend)
@@ -428,23 +426,28 @@ class DiffusionStructureHead(nn.Module):
                 device=device,
                 dtype=torch.float32,
             )
-        p = float(self.inference_p)
-        inv_p = 1.0 / p
-        k = torch.arange(steps, device=device, dtype=torch.float32)
-        base = self.inference_s_max**inv_p + (k / (steps - 1)) * (
-            self.inference_s_min**inv_p - self.inference_s_max**inv_p
+        power = float(self.inference_p)
+        inverse_power = 1.0 / power
+        step_indices = torch.arange(steps, device=device, dtype=torch.float32)
+        schedule_base = self.inference_s_max**inverse_power + (
+            step_indices / (steps - 1)
+        ) * (
+            self.inference_s_min**inverse_power
+            - self.inference_s_max**inverse_power
         )
-        schedule = self.sigma_data * base.pow(p)
+        schedule = self.sigma_data * schedule_base.pow(power)
         return F.pad(schedule, (0, 1), value=0.0)
 
     @staticmethod
     def _random_rotations(n: int, dtype: torch.dtype, device: torch.device) -> Tensor:
-        q = torch.randn((n, 4), dtype=dtype, device=device)
-        scale = torch.sqrt((q * q).sum(dim=1))
-        signs = torch.where(q[:, 0] < 0, -scale, scale)
-        q = q / signs[:, None]
-        r, i, j, k = torch.unbind(q, dim=-1)
-        two_s = 2.0 / (q * q).sum(dim=-1)
+        quaternions = torch.randn((n, 4), dtype=dtype, device=device)
+        quaternion_norms = torch.sqrt((quaternions * quaternions).sum(dim=1))
+        signed_norms = torch.where(
+            quaternions[:, 0] < 0, -quaternion_norms, quaternion_norms
+        )
+        quaternions = quaternions / signed_norms[:, None]
+        r, i, j, k = torch.unbind(quaternions, dim=-1)
+        two_s = 2.0 / (quaternions * quaternions).sum(dim=-1)
         return torch.stack(
             (
                 1 - two_s * (j * j + k * k),
@@ -463,24 +466,25 @@ class DiffusionStructureHead(nn.Module):
     def _center_random_augmentation(
         self, x: Tensor, atom_mask: Tensor, second_coords: Tensor | None = None
     ) -> tuple[Tensor, Tensor | None]:
-        """Algorithm 19: center + random rotation + translation."""
-        bsz = x.shape[0]
-        mask = atom_mask.unsqueeze(-1)  # [B, A, 1]
-        denom = mask.sum(dim=1, keepdim=True).clamp(min=1)
-        mean = (x * mask).sum(dim=1, keepdim=True) / denom
-        x = x - mean
+        """Center coordinates, then apply a random rigid transformation."""
+        # x: (b, n_atom, 3); atom_mask: (b, n_atom)
+        batch_size = x.shape[0]
+        expanded_mask = atom_mask.unsqueeze(-1)
+        atom_count = expanded_mask.sum(dim=1, keepdim=True).clamp(min=1)
+        centroid = (x * expanded_mask).sum(dim=1, keepdim=True) / atom_count
+        x = x - centroid
         if second_coords is not None:
-            second_coords = second_coords - mean
+            second_coords = second_coords - centroid
 
-        r = self._random_rotations(bsz, x.dtype, x.device)
-        x = torch.einsum("bmd,bds->bms", x, r)
+        rotations = self._random_rotations(batch_size, x.dtype, x.device)
+        x = torch.einsum("bmd,bds->bms", x, rotations)
         if second_coords is not None:
-            second_coords = torch.einsum("bmd,bds->bms", second_coords, r)
+            second_coords = torch.einsum("bmd,bds->bms", second_coords, rotations)
 
-        t = torch.randn_like(x[:, 0:1, :])
-        x = x + t
+        translation = torch.randn_like(x[:, 0:1, :])
+        x = x + translation
         if second_coords is not None:
-            second_coords = second_coords + t
+            second_coords = second_coords + translation
         return x, second_coords
 
     @staticmethod
@@ -488,21 +492,35 @@ class DiffusionStructureHead(nn.Module):
         x: Tensor, x_gt: Tensor, w: Tensor, mask: Tensor
     ) -> Tensor:
         """Kabsch alignment: align x to x_gt with weights w."""
-        w = (mask * w).unsqueeze(-1)  # [B, N, 1]
-        denom = w.sum(dim=-2, keepdim=True).clamp(min=1e-8)
-        mu = (x * w).sum(dim=-2, keepdim=True) / denom
-        mu_gt = (x_gt * w).sum(dim=-2, keepdim=True) / denom
-        x_c = x - mu
-        xgt_c = x_gt - mu_gt
-        H = torch.einsum("bni,bnj->bij", w * xgt_c, x_c)
-        H32 = H.float()
-        U, _, Vh = torch.linalg.svd(H32, driver="gesvd" if H32.is_cuda else None)
-        det = torch.linalg.det(U @ Vh)
-        ones = torch.ones_like(det)
-        R = (U @ torch.diag_embed(torch.stack([ones, ones, det], dim=-1)) @ Vh).to(
-            H.dtype
+        # x, x_gt: (b, n, 3); w, mask: (b, n)
+        weights = (mask * w).unsqueeze(-1)  # (b, n, 1)
+        total_weight = weights.sum(dim=-2, keepdim=True).clamp(min=1e-8)
+        centroid = (x * weights).sum(dim=-2, keepdim=True) / total_weight
+        target_centroid = (
+            (x_gt * weights).sum(dim=-2, keepdim=True) / total_weight
         )
-        return x_c @ R.transpose(-1, -2) + mu_gt
+        centered_coords = x - centroid
+        centered_target = x_gt - target_centroid
+        covariance = torch.einsum(
+            "bni,bnj->bij",
+            weights * centered_target,
+            centered_coords,
+        )
+        covariance_fp32 = covariance.float()  # (b, 3, 3)
+        left_vectors, _, right_vectors_t = torch.linalg.svd(
+            covariance_fp32,
+            driver="gesvd" if covariance_fp32.is_cuda else None,
+        )
+        orientation = torch.linalg.det(left_vectors @ right_vectors_t)
+        ones = torch.ones_like(orientation)
+        rotation = (
+            left_vectors
+            @ torch.diag_embed(torch.stack([ones, ones, orientation], dim=-1))
+            @ right_vectors_t
+        ).to(
+            covariance.dtype
+        )
+        return centered_coords @ rotation.transpose(-1, -2) + target_centroid
 
     @torch.inference_mode()
     def sample(
@@ -545,7 +563,9 @@ class DiffusionStructureHead(nn.Module):
         device = s_inputs.device
         target_batch = s_inputs.shape[0] * num_diffusion_samples
 
-        inference_cache: dict[str, Tensor] | None = {} if use_inference_cache else None
+        inference_cache: InferenceCache | None = (
+            {} if use_inference_cache else None
+        )
 
         steps = (
             self.inference_num_steps
@@ -558,8 +578,12 @@ class DiffusionStructureHead(nn.Module):
             schedule = schedule[schedule <= float(max_inference_sigma)]
             schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
 
-        lam = self.noise_scale if noise_scale is None else float(noise_scale)
-        eta = self.step_scale if step_scale is None else float(step_scale)
+        sampling_noise_scale = (
+            self.noise_scale if noise_scale is None else float(noise_scale)
+        )
+        sampling_step_scale = (
+            self.step_scale if step_scale is None else float(step_scale)
+        )
 
         x = schedule[0] * torch.randn(
             target_batch, n_atoms, 3, device=device, dtype=torch.float32
@@ -586,7 +610,9 @@ class DiffusionStructureHead(nn.Module):
 
             sigma_tm_val = float(sigma_tm.item())
             t_hat_val = sigma_tm_val * (1.0 + float(gamma.item()))
-            eps_std = lam * max(t_hat_val**2 - sigma_tm_val**2, 0.0) ** 0.5
+            eps_std = sampling_noise_scale * max(
+                t_hat_val**2 - sigma_tm_val**2, 0.0
+            ) ** 0.5
             x_noisy = x + eps_std * torch.randn_like(x)
 
             is_last_step = step_idx == num_steps - 1
@@ -594,7 +620,7 @@ class DiffusionStructureHead(nn.Module):
                 is_last_step or denoising_early_exit_rmsd is not None
             )
 
-            dm_out = self.diffusion_module(
+            denoising_output = self.diffusion_module(
                 x_noisy=x_noisy,
                 t_hat=torch.full(
                     (target_batch,), t_hat_val, device=device, dtype=torch.float32
@@ -622,39 +648,43 @@ class DiffusionStructureHead(nn.Module):
                 inference_cache=inference_cache,
             )
 
-            x_denoised = dm_out["x_denoised"]
-            token_repr = dm_out["token_repr"]
+            x_denoised = denoising_output["x_denoised"]
+            token_repr = denoising_output["token_repr"]
             if request_atom_repr:
-                diff_atom_intermediates = dm_out.get("atom_intermediates")
+                diff_atom_intermediates = denoising_output.get("atom_intermediates")
 
-            # Reverse diffusion alignment (Kabsch)
+            # Align the noisy state to the current denoised prediction.
             with torch.autocast(device_type="cuda", enabled=False):
                 x_noisy = self._weighted_rigid_align(
                     x_noisy.float(), x_denoised.float(), atom_mask, atom_mask
                 )
             x_noisy = x_noisy.to(dtype=x_denoised.dtype)
 
-            # ODE/SDE step
             sigma_t_val = float(sigma_t.item())
             denoised_over_sigma = (x_noisy - x_denoised) / t_hat_val
-            x = x_noisy + eta * (sigma_t_val - t_hat_val) * denoised_over_sigma
+            x = x_noisy + sampling_step_scale * (
+                sigma_t_val - t_hat_val
+            ) * denoised_over_sigma
 
-            # Denoising early-exit: stop when consecutive predictions converge
+            # Stop once consecutive denoised predictions converge.
             if (
                 denoising_early_exit_rmsd is not None
                 and x_denoised_prev is not None
                 and step_idx >= 1
             ):
                 with torch.autocast(device_type="cuda", enabled=False):
-                    aligned = self._weighted_rigid_align(
+                    aligned_previous = self._weighted_rigid_align(
                         x_denoised_prev.float(),
                         x_denoised.float(),
                         atom_mask,
                         atom_mask,
                     )
-                diff = (x_denoised.float() - aligned) * atom_mask.unsqueeze(-1)
+                coordinate_delta = (
+                    x_denoised.float() - aligned_previous
+                ) * atom_mask.unsqueeze(-1)
                 per_sample_rmsd = (
-                    diff.pow(2).sum(dim=(-1, -2)) / atom_mask.sum(dim=-1).clamp(min=1)
+                    coordinate_delta.pow(2).sum(dim=(-1, -2))
+                    / atom_mask.sum(dim=-1).clamp(min=1)
                 ).sqrt()
                 if per_sample_rmsd.max().item() < denoising_early_exit_rmsd:
                     x = x_denoised
