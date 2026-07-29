@@ -19,7 +19,12 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
-from .attention import SWAAtomTransformer
+from .attention import (
+    AtomAttentionParams,
+    AtomEncoderCache,
+    InferenceCache,
+    SWAAtomTransformer,
+)
 from .constants import (
     ATOM_FEATURE_DIM,
     CHAR_VOCAB_SIZE,
@@ -28,13 +33,8 @@ from .constants import (
     MAX_CHARS,
     XYZ_DIMS,
 )
-from .feedforward import (
-    Transition,
-)
-from .utils import (
-    gather_token_to_atom,
-    scatter_atom_to_token,
-)
+from .feedforward import Transition
+from .utils import gather_token_to_atom, scatter_atom_to_token
 
 _VALID_BACKENDS = (None,)
 
@@ -52,23 +52,14 @@ class DropoutResidual(nn.Module):
     def forward(self, residual: Tensor, delta: Tensor) -> Tensor:
         if self._r == 0.0 or not self.training:
             return residual + delta
-        shape = list(delta.shape)
-        shape[self._batch_dim] = 1
-        mask = self._impl(delta.new_ones(shape))
-        return residual + delta * mask
+        mask_shape = list(delta.shape)
+        mask_shape[self._batch_dim] = 1
+        dropout_mask = self._impl(delta.new_ones(mask_shape))
+        return residual + delta * dropout_mask
 
 
 class ESMFold2AtomEncoder(nn.Module):
-    """SWA atom encoder with atom_linear, atom_norm, atom_to_token_linear, [coords_linear], atom_transformer.
-
-    Args:
-        d_atom: atom hidden dim
-        d_token: token dim for atom_to_token aggregation
-        n_blocks, n_heads, swa_window_size, expansion_ratio: transformer params
-        structure_prediction: if True, creates coords_linear and uses full d_token
-        spatial_rope_base_frequency, n_spatial_rope_pairs_per_axis,
-        n_uid_rope_pairs, uid_rope_base_frequency: 3D RoPE config
-    """
+    """Encode reference atoms and aggregate them into token representations."""
 
     def __init__(
         self,
@@ -107,9 +98,8 @@ class ESMFold2AtomEncoder(nn.Module):
             uid_rope_base_frequency=uid_rope_base_frequency,
         )
 
-        # Output aggregation: d_token for structure prediction, d_token//2 for inputs
-        out_dim = d_token if structure_prediction else d_token // 2
-        self.atom_to_token_linear = nn.Linear(d_atom, out_dim, bias=False)
+        token_output_dim = d_token if structure_prediction else d_token // 2
+        self.atom_to_token_linear = nn.Linear(d_atom, token_output_dim, bias=False)
 
     def forward(
         self,
@@ -126,41 +116,55 @@ class ESMFold2AtomEncoder(nn.Module):
         z_ij: Tensor | None = None,
         num_diffusion_samples: int = 1,
         return_intermediates: bool = False,
-        inference_cache: dict | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor, tuple, list[Tensor]]:
-        """Returns (a, q, c, attention_params, intermediates).
+        inference_cache: InferenceCache | None = None,
+    ) -> tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        AtomAttentionParams,
+        list[Tensor],
+    ]:
+        """Return token features, atom states, attention inputs, and traces.
 
         ``inference_cache`` caches step-invariant atom-wise tensors:
         base atom features, 3D RoPE, attention mask, and token count.
         """
-        B, N = ref_pos.shape[:2]
+        # ref_pos: (b, n_atom, 3); atom_to_token: (b, n_atom)
+        batch_size, n_atoms = ref_pos.shape[:2]
 
         layer_cache = None
         if inference_cache is not None:
-            layer_cache = inference_cache.setdefault("atomencoder", {})
+            layer_cache = cast(
+                AtomEncoderCache,
+                inference_cache.setdefault("atomencoder", {}),
+            )
 
         if layer_cache is None or len(layer_cache) == 0:
-            atom_feats = torch.cat(
+            atom_features = torch.cat(
                 [
                     ref_pos,
                     ref_charge.unsqueeze(-1),
                     atom_attention_mask.unsqueeze(-1),
                     ref_element,
-                    ref_atom_name_chars.reshape(B, N, MAX_CHARS * CHAR_VOCAB_SIZE),
+                    ref_atom_name_chars.reshape(
+                        batch_size, n_atoms, MAX_CHARS * CHAR_VOCAB_SIZE
+                    ),
                 ],
                 dim=-1,
             )
-            c_base = self.atom_norm(self.atom_linear(atom_feats))
+            c_base = self.atom_norm(self.atom_linear(atom_features))
             cos, sin = self.atom_transformer._build_3d_rope(ref_pos, ref_space_uid)
             cos = cos.repeat_interleave(num_diffusion_samples, 0)
             sin = sin.repeat_interleave(num_diffusion_samples, 0)
-            mask_exp = atom_attention_mask.repeat_interleave(num_diffusion_samples, 0)
-            attention_params = (cos, sin, mask_exp)
+            expanded_atom_mask = atom_attention_mask.repeat_interleave(
+                num_diffusion_samples, 0
+            )
+            attention_params = (cos, sin, expanded_atom_mask)
             n_tokens = int(atom_to_token.max().item()) + 1
             if layer_cache is not None:
                 layer_cache["c_base"] = c_base
                 layer_cache["attention_params"] = attention_params
-                layer_cache["mask_exp"] = mask_exp
+                layer_cache["mask_exp"] = expanded_atom_mask
                 layer_cache["n_tokens"] = n_tokens
                 layer_cache["atom_to_token_exp"] = atom_to_token.repeat_interleave(
                     num_diffusion_samples, 0
@@ -168,7 +172,7 @@ class ESMFold2AtomEncoder(nn.Module):
         else:
             c_base = layer_cache["c_base"]
             attention_params = layer_cache["attention_params"]
-            mask_exp = layer_cache["mask_exp"]
+            expanded_atom_mask = layer_cache["mask_exp"]
             n_tokens = layer_cache["n_tokens"]
 
         c = c_base
@@ -197,24 +201,27 @@ class ESMFold2AtomEncoder(nn.Module):
             q = result
             intermediates = []
 
-        q_to_a = F.relu(self.atom_to_token_linear(q))
+        token_updates_by_atom = F.relu(self.atom_to_token_linear(q))
         if layer_cache is not None and "atom_to_token_exp" in layer_cache:
             atom_to_token_exp = layer_cache["atom_to_token_exp"]
         else:
             atom_to_token_exp = atom_to_token.repeat_interleave(
                 num_diffusion_samples, 0
             )
-        a = scatter_atom_to_token(
-            q_to_a, atom_to_token_exp, n_tokens, atom_mask=mask_exp.bool()
+        token_features = scatter_atom_to_token(
+            token_updates_by_atom,
+            atom_to_token_exp,
+            n_tokens,
+            atom_mask=expanded_atom_mask.bool(),
         )
 
-        return a, q, c, attention_params, intermediates
+        return token_features, q, c, attention_params, intermediates
 
 
 
 
 class ESMFold2AtomDecoder(nn.Module):
-    """SWA atom decoder with token_to_atom_linear, atom_transformer, norm, output_linear."""
+    """Decode token representations into per-atom coordinate updates."""
 
     def __init__(
         self,
@@ -252,17 +259,18 @@ class ESMFold2AtomDecoder(nn.Module):
         a_i: Tensor,
         q_l: Tensor,
         c_l: Tensor,
-        p_lm: tuple,
+        p_lm: AtomAttentionParams,
         atom_to_token: Tensor,
         atom_attention_mask: Tensor,
         num_diffusion_samples: int = 1,
         return_intermediates: bool = False,
     ) -> tuple[Tensor, list[Tensor]]:
-        """Returns (r_update, intermediates)."""
+        """Return ``(b, n_atom, 3)`` coordinate updates and optional traces."""
+        # a_i: (b, n_token, d_token); q_l, c_l: (b, n_atom, d_atom)
         atom_to_token_exp = atom_to_token.repeat_interleave(num_diffusion_samples, 0)
-        a_to_q = self.token_to_atom_linear(a_i)
-        a_to_q = gather_token_to_atom(a_to_q, atom_to_token_exp)
-        q_l = q_l + a_to_q
+        atom_updates = self.token_to_atom_linear(a_i)
+        atom_updates = gather_token_to_atom(atom_updates, atom_to_token_exp)
+        q_l = q_l + atom_updates
 
         result = self.atom_transformer(
             q_l=q_l,
@@ -276,8 +284,8 @@ class ESMFold2AtomDecoder(nn.Module):
             q_l = result
             intermediates = []
 
-        r_l = self.output_linear(self.norm(q_l))
-        return r_l, intermediates
+        coordinate_updates = self.output_linear(self.norm(q_l))
+        return coordinate_updates, intermediates
 
 
 
@@ -321,10 +329,14 @@ class TriangleMultiplicativeBlock(nn.Module):
         self, left_stream: Tensor, right_stream: Tensor, chunk_size: int
     ) -> Tensor:
         """Compute the triangular einsum in chunks along the output i-dimension."""
-        L = left_stream.shape[1] if self.flow == "outgoing" else left_stream.shape[2]
-        chunks = []
-        for start in range(0, L, chunk_size):
-            end = min(start + chunk_size, L)
+        pair_length = (
+            left_stream.shape[1]
+            if self.flow == "outgoing"
+            else left_stream.shape[2]
+        )
+        contracted_chunks: list[Tensor] = []
+        for start in range(0, pair_length, chunk_size):
+            end = min(start + chunk_size, pair_length)
             if self.flow == "outgoing":
                 chunk = torch.einsum(
                     self._einsum_equation, left_stream[:, start:end], right_stream
@@ -333,10 +345,11 @@ class TriangleMultiplicativeBlock(nn.Module):
                 chunk = torch.einsum(
                     self._einsum_equation, left_stream[:, :, start:end], right_stream
                 )
-            chunks.append(chunk)
-        return torch.cat(chunks, dim=1)
+            contracted_chunks.append(chunk)
+        return torch.cat(contracted_chunks, dim=1)
 
     def forward(self, pair_grid: Tensor, visibility: Tensor | None = None) -> Tensor:
+        # pair_grid: (b, n, n, d_pair); visibility: (b, n, n)
         if visibility is None:
             visibility = pair_grid.new_ones(pair_grid.shape[:-1])
 
@@ -359,7 +372,7 @@ class TriangleMultiplicativeBlock(nn.Module):
 
 
 class TriangleMultiplicativeUpdate(nn.Module):
-    """Thin wrapper exposing the triangular mixer with explicit orientation (v3)."""
+    """Apply a triangular multiplicative update in one orientation."""
 
     def __init__(self, dim: int = 128, _outgoing: bool = True) -> None:
         super().__init__()
@@ -384,7 +397,7 @@ class TriangleMultiplicativeUpdate(nn.Module):
 
 
 class PairUpdateBlock(nn.Module):
-    """tri_mul_out, tri_mul_in, pair_transition."""
+    """Apply outgoing and incoming triangular updates plus a transition."""
 
     def __init__(self, d_pair: int = 256, expansion_ratio: int = 4) -> None:
         super().__init__()
@@ -417,7 +430,7 @@ class PairUpdateBlock(nn.Module):
 
 
 class FoldingTrunk(nn.Module):
-    """ModuleList of PairUpdateBlocks."""
+    """Refine pair representations through repeated pair-update blocks."""
 
     def __init__(
         self, n_layers: int = 24, d_pair: int = 256, expansion_ratio: int = 4
@@ -448,6 +461,9 @@ class FoldingTrunk(nn.Module):
             else:
                 pair = fn(pair)
         return pair
+
+
+# These imports remain late to preserve the blocks/diffusion import cycle.
 
 from .diffusion import (
     DiffusionConditioning,

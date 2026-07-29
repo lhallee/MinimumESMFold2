@@ -14,7 +14,7 @@ from .utils import _seed_context
 
 
 class RowAttentionPooling(nn.Module):
-    """Row-wise attention pooling: attn_proj, out_proj."""
+    """Pool each pair row into one single representation."""
 
     def __init__(self, d_pair: int, d_single: int) -> None:
         super().__init__()
@@ -22,20 +22,21 @@ class RowAttentionPooling(nn.Module):
         self.out_proj = nn.Linear(d_pair, d_single, bias=False)
 
     def forward(self, z: Tensor, mask: Tensor) -> Tensor:
-        scores = self.attn_proj(z).squeeze(-1)
+        # z: (b, l, l, d_pair); mask: (b, l)
+        scores = self.attn_proj(z).squeeze(-1)  # (b, l, l)
         mask_bias = torch.where(
             mask[:, None, :].bool(),
             torch.zeros_like(scores),
             torch.full_like(scores, -1e9),
-        )
-        scores = scores + mask_bias
-        weights = F.softmax(scores, dim=-1)
-        pooled = torch.einsum("bnm,bnmd->bnd", weights, z)
-        return self.out_proj(pooled)
+        )  # (b, l, l)
+        scores = scores + mask_bias  # (b, l, l)
+        weights = F.softmax(scores, dim=-1)  # (b, l, l)
+        pooled = torch.einsum("bnm,bnmd->bnd", weights, z)  # (b, l, d_pair)
+        return self.out_proj(pooled)  # (b, l, d_single)
 
 
 class InputsEmbedder(nn.Module):
-    """Embeds input features including atom-level encoding via SWA attention."""
+    """Combine atom-attention features with residue and MSA features."""
 
     def __init__(self, config: ESMFold2Config) -> None:
         super().__init__()
@@ -50,7 +51,7 @@ class InputsEmbedder(nn.Module):
             n_heads=swa_cfg.n_heads,
             swa_window_size=swa_cfg.swa_window_size,
             expansion_ratio=swa_cfg.expansion_ratio,
-            structure_prediction=False,  # no coords_linear
+            structure_prediction=False,
             spatial_rope_base_frequency=swa_cfg.spatial_rope_base_frequency,
             n_spatial_rope_pairs_per_axis=swa_cfg.n_spatial_rope_pairs_per_axis,
             n_uid_rope_pairs=swa_cfg.n_uid_rope_pairs,
@@ -73,9 +74,13 @@ class InputsEmbedder(nn.Module):
         """Embed inputs into per-token features.
 
         Returns:
-            [B, L, d_inputs] concatenation of atom encoding, aatype, profile,
+            ``(b, l, d_inputs)`` concatenation of atom encoding, aatype, profile,
             and deletion_mean.
         """
+        # aatype/profile: (b, l, r); deletion_mean: (b, l)
+        # ref_pos: (b, a, 3); atom_attention_mask/ref_space_uid: (b, a)
+        # ref_charge: (b, a); ref_element: (b, a, e)
+        # ref_atom_name_chars: (b, a, 4, c); atom_to_token: (b, a)
         a, _q, _c, _attn_params, _intermediates = self.atom_attention_encoder(
             ref_pos=ref_pos,
             atom_attention_mask=atom_attention_mask,
@@ -84,16 +89,16 @@ class InputsEmbedder(nn.Module):
             ref_element=ref_element,
             ref_atom_name_chars=ref_atom_name_chars,
             atom_to_token=atom_to_token,
-        )
-        return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)
-
-
-
+        )  # a: (b, l, d_atom_token)
+        return torch.cat(
+            [a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1
+        )  # (b, l, d_inputs)
 
 class ResIdxAsymIdSymIdEntityIdEncoding(nn.Module):
-    """embed.weight [d_pair, n_features] where n_features = 2*(2*r_bins+2) + 1 + (2*c_bins+2).
+    """Encode pairwise residue, token, chain, and entity relationships.
 
-    For default r_bins=32, c_bins=2: 2*66 + 1 + 6 = 139.
+    ``embed.weight`` has shape ``(d_pair, n_features)``, where
+    ``n_features = 2 * (2 * r_bins + 2) + 1 + (2 * c_bins + 2)``.
     """
 
     def __init__(
@@ -124,62 +129,70 @@ class ResIdxAsymIdSymIdEntityIdEncoding(nn.Module):
         entity_id: Tensor,
         token_index: Tensor,
     ) -> Tensor:
-        bij_same_chain = asym_id.unsqueeze(2) == asym_id.unsqueeze(1)
-        bij_same_residue = residue_index.unsqueeze(2) == residue_index.unsqueeze(1)
-        bij_same_entity = entity_id.unsqueeze(2) == entity_id.unsqueeze(1)
+        # residue_index/asym_id/sym_id/entity_id/token_index: (b, l)
+        same_chain = asym_id.unsqueeze(2) == asym_id.unsqueeze(1)  # (b, l, l)
+        same_residue = (
+            residue_index.unsqueeze(2) == residue_index.unsqueeze(1)
+        )  # (b, l, l)
+        same_entity = entity_id.unsqueeze(2) == entity_id.unsqueeze(1)  # (b, l, l)
 
-        dij_residue = residue_index.unsqueeze(2) - residue_index.unsqueeze(1)
-        dij_residue = torch.clip(
-            dij_residue + self.n_relative_residx_bins,
+        residue_offset = residue_index.unsqueeze(2) - residue_index.unsqueeze(
+            1
+        )  # (b, l, l)
+        residue_offset = torch.clip(
+            residue_offset + self.n_relative_residx_bins,
             0,
             2 * self.n_relative_residx_bins,
-        )
-        dij_residue = torch.where(
-            bij_same_chain, dij_residue, 2 * self.n_relative_residx_bins + 1
-        )
-        aij_rel_pos = F.one_hot(dij_residue, 2 * self.n_relative_residx_bins + 2)
+        )  # (b, l, l)
+        residue_offset = torch.where(
+            same_chain, residue_offset, 2 * self.n_relative_residx_bins + 1
+        )  # (b, l, l)
+        relative_residue_features = F.one_hot(
+            residue_offset, 2 * self.n_relative_residx_bins + 2
+        )  # (b, l, l, 2 * r_bins + 2)
 
-        dij_token = torch.clip(
+        token_offset = torch.clip(
             token_index.unsqueeze(2)
             - token_index.unsqueeze(1)
             + self.n_relative_residx_bins,
             0,
             2 * self.n_relative_residx_bins,
-        )
-        dij_token = torch.where(
-            bij_same_chain & bij_same_residue,
-            dij_token,
+        )  # (b, l, l)
+        token_offset = torch.where(
+            same_chain & same_residue,
+            token_offset,
             2 * self.n_relative_residx_bins + 1,
-        )
-        aij_rel_token = F.one_hot(dij_token, 2 * self.n_relative_residx_bins + 2)
+        )  # (b, l, l)
+        relative_token_features = F.one_hot(
+            token_offset, 2 * self.n_relative_residx_bins + 2
+        )  # (b, l, l, 2 * r_bins + 2)
 
-        dij_chain = torch.clip(
+        chain_offset = torch.clip(
             sym_id.unsqueeze(2) - sym_id.unsqueeze(1) + self.n_relative_chain_bins,
             0,
             2 * self.n_relative_chain_bins,
-        )
-        dij_chain = torch.where(
-            bij_same_chain, 2 * self.n_relative_chain_bins + 1, dij_chain
-        )
-        aij_rel_chain = F.one_hot(dij_chain, 2 * self.n_relative_chain_bins + 2)
+        )  # (b, l, l)
+        chain_offset = torch.where(
+            same_chain, 2 * self.n_relative_chain_bins + 1, chain_offset
+        )  # (b, l, l)
+        relative_chain_features = F.one_hot(
+            chain_offset, 2 * self.n_relative_chain_bins + 2
+        )  # (b, l, l, 2 * c_bins + 2)
 
-        feats = torch.cat(
+        pair_features = torch.cat(
             [
-                aij_rel_pos.float(),
-                aij_rel_token.float(),
-                bij_same_entity.float().unsqueeze(-1),
-                aij_rel_chain.float(),
+                relative_residue_features.float(),
+                relative_token_features.float(),
+                same_entity.float().unsqueeze(-1),
+                relative_chain_features.float(),
             ],
             dim=-1,
-        )
+        )  # (b, l, l, n_features)
 
-        return self.embed(feats)
-
-
-
+        return self.embed(pair_features)  # (b, l, l, d_pair)
 
 class SingleToPair(nn.Module):
-    """downproject, output_mlp (Sequential of Linear, GELU, Linear)."""
+    """Build pair features from projected single representations."""
 
     def __init__(self, input_dim: int, downproject_dim: int, output_dim: int) -> None:
         super().__init__()
@@ -191,22 +204,17 @@ class SingleToPair(nn.Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        x = self.downproject(x)
+        # x: (b, l, d_input)
+        x = self.downproject(x)  # (b, l, d_downproject)
         x = torch.cat(
             [(x.unsqueeze(2) * x.unsqueeze(1)), (x.unsqueeze(2) - x.unsqueeze(1))],
             dim=3,
-        )
-        return self.output_mlp(x)
+        )  # (b, l, l, 2 * d_downproject)
+        return self.output_mlp(x)  # (b, l, l, d_output)
 
 
 class LanguageModelShim(nn.Module):
-    """Shim holding the trainable projection weights for LM integration.
-
-    Contains:
-    - base_z_combine: nn.Parameter [num_layers+1]
-    - base_z_linear: Sequential(LayerNorm(d_model), Linear(d_model, d_z, bias=False))
-    - base_z_mlp: Sequential(SingleToPair(d_z, d_z, d_z), LayerNorm(d_z))
-    """
+    """Combine ESMC layers and project them into pair features."""
 
     def __init__(
         self, d_z: int = 256, d_model: int = 2560, num_layers: int = 80
@@ -223,23 +231,20 @@ class LanguageModelShim(nn.Module):
         """Project pre-computed ESMC hidden states to pair representation.
 
         Args:
-            hidden_states: [B, L, num_layers+1, d_model] from ESMC 6B.
+            hidden_states: ``(b, l, n_layers + 1, d_model)`` from ESMC 6B.
             lm_dropout: Dropout probability applied to the pair
                 representation after ``base_z_mlp``.
 
         Returns:
-            [B, L, L, d_pair] pair representation.
+            ``(b, l, l, d_z)`` pair representation.
         """
-        lm_z = self.base_z_linear(hidden_states)  # [B, L, 81, d_z]
-        weights = self.base_z_combine.softmax(0)  # [81]
-        lm_z = (weights @ lm_z).squeeze(-2)  # [B, L, d_z]
-        lm_z = self.base_z_mlp(lm_z)  # [B, L, L, d_z]
+        lm_z = self.base_z_linear(hidden_states)  # (b, l, n_layers + 1, d_z)
+        layer_weights = self.base_z_combine.softmax(0)  # (n_layers + 1,)
+        lm_z = (layer_weights @ lm_z).squeeze(-2)  # (b, l, d_z)
+        lm_z = self.base_z_mlp(lm_z)  # (b, l, l, d_z)
         if lm_dropout > 0:
-            lm_z = F.dropout(lm_z, p=lm_dropout, training=True)
-        return lm_z
-
-
-
+            lm_z = F.dropout(lm_z, p=lm_dropout, training=True)  # (b, l, l, d_z)
+        return lm_z  # (b, l, l, d_z)
 
 def compute_lm_hidden_states(
     esmc: nn.Module,
@@ -250,108 +255,153 @@ def compute_lm_hidden_states(
     token_mask: Tensor,
     pad_to_multiple: int | None = None,
 ) -> Tensor:
-    """Run ESMC with BOS/EOS wrapping, return hidden states [B, L, N, D] with N=81 layers.
+    """Return ESMC states as ``(b, l, n_layers + 1, d_model)``.
 
     Atom-tokenized modified residues (HYP, MSE, ACE, NH2, ...) span multiple
     structure tokens but share a single ``(asym_id, residue_index)`` key.
-    Collapse them to one LM token per residue before running the LM (the LM
-    was trained on per-residue inputs, not per-atom), then scatter the
-    hidden states back to the per-token layout.
+    ESMC receives one token per residue; its outputs are scattered back to all
+    matching structure tokens.
     """
-    B, L = input_ids.shape
+    # input_ids/asym_id/residue_index/mol_type/token_mask: (b, l)
+    batch_size, token_count = input_ids.shape
     device = input_ids.device
-    protein_mask = (mol_type == 0) & token_mask
+    protein_mask = (mol_type == 0) & token_mask  # (b, l)
 
-    lm_input_list = []
-    lm_lengths = []
-    # Per-batch maps from (original protein-token index) to (LM input position).
+    lm_sequences: list[Tensor] = []
+    lm_lengths: list[int] = []
     expand_maps: list[Tensor] = []
-    for b in range(B):
-        mask_b = protein_mask[b]
-        ids_b = input_ids[b][mask_b]
-        asym_b = asym_id[b][mask_b]
-        res_b = residue_index[b][mask_b]
+    for batch_index in range(batch_size):
+        batch_protein_mask = protein_mask[batch_index]  # (l,)
+        protein_ids = input_ids[batch_index][batch_protein_mask]  # (p,)
+        protein_asym_id = asym_id[batch_index][batch_protein_mask]  # (p,)
+        protein_residue_index = residue_index[batch_index][
+            batch_protein_mask
+        ]  # (p,)
 
-        # Collapse: keep first token per (asym_id, residue_index) key, in
-        # input order. ``inverse`` maps each original protein-token to its
-        # collapsed residue index.
-        keys = torch.stack((asym_b, res_b), dim=1)
-        unique_keys, inverse = torch.unique(keys, dim=0, return_inverse=True)
-        n_unique = unique_keys.size(0)
-        token_positions = torch.arange(keys.size(0), device=device, dtype=torch.long)
-        first_pos = torch.full(
-            (n_unique,), keys.size(0), device=device, dtype=torch.long
+        # Collapse atom-expanded residues while preserving input order.
+        residue_keys = torch.stack(
+            (protein_asym_id, protein_residue_index), dim=1
+        )  # (p, 2)
+        unique_residue_keys, inverse_residue_index = torch.unique(
+            residue_keys, dim=0, return_inverse=True
+        )  # (u, 2), (p,)
+        unique_residue_count = unique_residue_keys.size(0)
+        protein_positions = torch.arange(
+            residue_keys.size(0), device=device, dtype=torch.long
+        )  # (p,)
+        first_residue_positions = torch.full(
+            (unique_residue_count,),
+            residue_keys.size(0),
+            device=device,
+            dtype=torch.long,
+        )  # (u,)
+        first_residue_positions.scatter_reduce_(
+            0,
+            inverse_residue_index,
+            protein_positions,
+            reduce="amin",
+            include_self=True,
         )
-        first_pos.scatter_reduce_(
-            0, inverse, token_positions, reduce="amin", include_self=True
+        ordered_residues = torch.argsort(first_residue_positions)  # (u,)
+        ordered_first_positions = first_residue_positions[ordered_residues]  # (u,)
+        collapsed_ids = protein_ids[ordered_first_positions]  # (u,)
+        collapsed_asym_id = protein_asym_id[ordered_first_positions]  # (u,)
+        residue_order = torch.empty_like(ordered_residues)  # (u,)
+        residue_order[ordered_residues] = torch.arange(
+            unique_residue_count, device=device, dtype=torch.long
         )
-        ordered = torch.argsort(first_pos)
-        first_pos_ordered = first_pos[ordered]
-        ids_collapsed = ids_b[first_pos_ordered]
-        asym_collapsed = asym_b[first_pos_ordered]
-        remap = torch.empty_like(ordered)
-        remap[ordered] = torch.arange(n_unique, device=device, dtype=torch.long)
-        inverse_ordered = remap[inverse]
+        ordered_inverse_index = residue_order[inverse_residue_index]  # (p,)
 
-        chain_ids = asym_collapsed.unique(sorted=True)
-        # [BOS] chain1 [EOS BOS] chain2 ... [EOS]
-        parts: list[Tensor] = [torch.tensor([0], device=device, dtype=ids_b.dtype)]
-        # Per-chain LM positions accumulate; track them for the expand map.
-        per_token_lm_pos = torch.empty(n_unique, device=device, dtype=torch.long)
-        cursor = 1  # position 0 is the leading BOS
-        for i, cid in enumerate(chain_ids):
-            in_chain = (asym_collapsed == cid).nonzero(as_tuple=True)[0]
-            parts.append(ids_collapsed[in_chain])
-            per_token_lm_pos[in_chain] = torch.arange(
-                cursor, cursor + in_chain.shape[0], device=device, dtype=torch.long
+        # Insert BOS/EOS boundaries between chains.
+        chain_ids = collapsed_asym_id.unique(sorted=True)  # (k,)
+        sequence_parts: list[Tensor] = [
+            torch.tensor([0], device=device, dtype=protein_ids.dtype)
+        ]
+        collapsed_to_lm_position = torch.empty(
+            unique_residue_count, device=device, dtype=torch.long
+        )  # (u,)
+        lm_cursor = 1
+        for chain_index, chain_id in enumerate(chain_ids):
+            chain_residue_indices = (
+                (collapsed_asym_id == chain_id).nonzero(as_tuple=True)[0]
+            )  # (u_chain,)
+            sequence_parts.append(collapsed_ids[chain_residue_indices])
+            collapsed_to_lm_position[chain_residue_indices] = torch.arange(
+                lm_cursor,
+                lm_cursor + chain_residue_indices.shape[0],
+                device=device,
+                dtype=torch.long,
             )
-            cursor += in_chain.shape[0]
-            if i < len(chain_ids) - 1:
-                parts.append(torch.tensor([2, 0], device=device, dtype=ids_b.dtype))
-                cursor += 2  # EOS + BOS
-        parts.append(torch.tensor([2], device=device, dtype=ids_b.dtype))
-        lm_seq = torch.cat(parts)
-        lm_input_list.append(lm_seq)
-        lm_lengths.append(lm_seq.shape[0])
+            lm_cursor += chain_residue_indices.shape[0]
+            if chain_index < len(chain_ids) - 1:
+                sequence_parts.append(
+                    torch.tensor([2, 0], device=device, dtype=protein_ids.dtype)
+                )
+                lm_cursor += 2
+        sequence_parts.append(
+            torch.tensor([2], device=device, dtype=protein_ids.dtype)
+        )
+        lm_sequence = torch.cat(sequence_parts)  # (l_lm_batch,)
+        lm_sequences.append(lm_sequence)
+        lm_lengths.append(lm_sequence.shape[0])
 
-        # Original protein-token position to LM input position.
-        prot_pos_b = mask_b.nonzero(as_tuple=True)[0]
-        expand_map = torch.full((L,), -1, device=device, dtype=torch.long)
-        expand_map[prot_pos_b] = per_token_lm_pos[inverse_ordered]
+        protein_token_positions = batch_protein_mask.nonzero(as_tuple=True)[0]  # (p,)
+        expand_map = torch.full(
+            (token_count,), -1, device=device, dtype=torch.long
+        )  # (l,)
+        expand_map[protein_token_positions] = collapsed_to_lm_position[
+            ordered_inverse_index
+        ]
         expand_maps.append(expand_map)
 
-    # Pad to longest LM input; round to ``pad_to_multiple`` when fp8 is on
-    # (TE fp8 kernels assert prod(shape[:-1]) % 8 == 0).
-    max_len = max(lm_lengths)
+    # Pad the ESMC batch. FP8 kernels require prod(shape[:-1]) % 8 == 0.
+    padded_lm_length = max(lm_lengths)
     if pad_to_multiple is not None and pad_to_multiple > 1:
-        max_len = ((max_len + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
+        padded_lm_length = (
+            (padded_lm_length + pad_to_multiple - 1) // pad_to_multiple
+        ) * pad_to_multiple
     lm_input_ids = torch.full(
-        (B, max_len),
+        (batch_size, padded_lm_length),
         1,
         device=device,
-        dtype=input_ids.dtype,  # PAD=1
-    )
-    for b in range(B):
-        lm_input_ids[b, : lm_lengths[b]] = lm_input_list[b]
+        dtype=input_ids.dtype,
+    )  # (b, l_lm); PAD=1
+    for batch_index in range(batch_size):
+        lm_input_ids[batch_index, : lm_lengths[batch_index]] = lm_sequences[
+            batch_index
+        ]
 
-    # sequence_id for chain-aware attention; PAD tokens get -1 (no attention).
-    sequence_id = (lm_input_ids == 0).cumsum(dim=1) - 1  # BOS=0
-    sequence_id = sequence_id.masked_fill(lm_input_ids == 1, -1)  # PAD=1
+    sequence_id = (lm_input_ids == 0).cumsum(dim=1) - 1  # (b, l_lm); BOS=0
+    sequence_id = sequence_id.masked_fill(
+        lm_input_ids == 1, -1
+    )  # (b, l_lm); PAD=-1
 
+    # Run ESMC once for the padded batch.
     with torch.inference_mode():
-        esmc_out = esmc(
+        esmc_output = esmc(
             input_ids=lm_input_ids, sequence_id=sequence_id, output_hidden_states=True
         )
 
-    hs = esmc_out.hidden_states  # [n_layers+1, B, max_len, D]
-    n_layers_plus_1, _, _, D = hs.shape
-    result = torch.zeros(B, L, n_layers_plus_1, D, device=device, dtype=hs.dtype)
-    for b in range(B):
-        mb = protein_mask[b]
-        em = expand_maps[b][mb]  # [n_protein_tokens] LM positions
-        # hs[:, b, em, :] -> [n_layers+1, n_protein_tokens, D]
-        gathered = hs[:, b, em, :].permute(1, 0, 2)
-        result[b, mb.nonzero(as_tuple=True)[0]] = gathered
+    hidden_states = esmc_output.hidden_states  # (n_layers + 1, b, l_lm, d_model)
+    layer_count, _, _, hidden_dim = hidden_states.shape
+    expanded_hidden_states = torch.zeros(
+        batch_size,
+        token_count,
+        layer_count,
+        hidden_dim,
+        device=device,
+        dtype=hidden_states.dtype,
+    )  # (b, l, n_layers + 1, d_model)
 
-    return result.detach()
+    # Scatter residue states back to the structure-token layout.
+    for batch_index in range(batch_size):
+        batch_protein_mask = protein_mask[batch_index]  # (l,)
+        lm_positions = expand_maps[batch_index][batch_protein_mask]  # (p,)
+        gathered_states = hidden_states[
+            :, batch_index, lm_positions, :
+        ].permute(1, 0, 2)  # (p, n_layers + 1, d_model)
+        protein_token_positions = batch_protein_mask.nonzero(as_tuple=True)[0]  # (p,)
+        expanded_hidden_states[batch_index, protein_token_positions] = gathered_states
+
+    return expanded_hidden_states.detach()  # (b, l, n_layers + 1, d_model)
 

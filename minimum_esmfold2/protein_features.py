@@ -41,7 +41,7 @@ from .constants import (
 
 def _encode_atom_name(name: str) -> list[int]:
     padded = name.ljust(4)[:4]
-    return [ord(c) - 32 if c != " " else 0 for c in padded]
+    return [ord(char) - 32 if char != " " else 0 for char in padded]
 
 
 def prepare_protein_features(sequence: str) -> dict[str, Tensor]:
@@ -57,8 +57,8 @@ def prepare_protein_features(sequence: str) -> dict[str, Tensor]:
     if not sequence:
         raise ValueError("sequence must be non-empty")
 
-    res_3letter = [PROTEIN_1TO3.get(c, "UNK") for c in sequence]
-    L = len(sequence)
+    residue_names = [PROTEIN_1TO3.get(letter, "UNK") for letter in sequence]
+    n_tokens = len(sequence)  # l
 
     token_atom_starts: list[int] = []
     atom_records: list[tuple[int, str, str, int, tuple[float, float, float]]] = []
@@ -67,69 +67,84 @@ def prepare_protein_features(sequence: str) -> dict[str, Tensor]:
     distogram_rep_atom_idx: list[int] = []
 
     atom_cursor = 0
-    for t_idx, (letter, res_3) in enumerate(zip(sequence, res_3letter)):
-        atom_names = PROTEIN_HEAVY_ATOMS[res_3]
-        res_type = PROTEIN_RESIDUE_TO_RES_TYPE.get(res_3, PROTEIN_UNK_RES_TYPE)
+    for token_idx, (letter, residue_name) in enumerate(
+        zip(sequence, residue_names)
+    ):
+        atom_names = PROTEIN_HEAVY_ATOMS[residue_name]
+        res_type = PROTEIN_RESIDUE_TO_RES_TYPE.get(
+            residue_name, PROTEIN_UNK_RES_TYPE
+        )
         input_id = ESM_PROTEIN_VOCAB.get(letter, ESM_PROTEIN_VOCAB["X"])
 
         token_atom_starts.append(atom_cursor)
         for name in atom_names:
-            charge = PROTEIN_CHARGED_ATOMS.get((res_3, name), 0)
+            charge = PROTEIN_CHARGED_ATOMS.get((residue_name, name), 0)
             element = name[0]  # protein heavy atoms are all single-letter C/N/O/S
-            ref_pos = PROTEIN_REF_POS[res_3][name]
-            atom_records.append((t_idx, name, element, charge, ref_pos))
+            reference_position = PROTEIN_REF_POS[residue_name][name]
+            atom_records.append(
+                (token_idx, name, element, charge, reference_position)
+            )
             atom_cursor += 1
 
         rep_name = "CB" if "CB" in atom_names else "CA"
         distogram_rep_atom_idx.append(
-            token_atom_starts[t_idx] + atom_names.index(rep_name)
+            token_atom_starts[token_idx] + atom_names.index(rep_name)
         )
 
         res_type_vals.append(res_type)
         input_id_vals.append(input_id)
 
     n_real_atoms = len(atom_records)
-    n_atoms = math.ceil(n_real_atoms / 32) * 32 if n_real_atoms > 0 else 32
+    n_atoms = (
+        math.ceil(n_real_atoms / 32) * 32 if n_real_atoms > 0 else 32
+    )  # a, padded to 32 atoms
 
-    ref_pos = torch.zeros(n_atoms, 3, dtype=torch.float32)
-    ref_element = torch.zeros(n_atoms, dtype=torch.int64)
-    ref_charge = torch.zeros(n_atoms, dtype=torch.int8)
-    ref_atom_name_chars = torch.zeros(n_atoms, 4, dtype=torch.int64)
-    ref_space_uid = torch.zeros(n_atoms, dtype=torch.int64)
-    atom_attention_mask = torch.zeros(n_atoms, dtype=torch.bool)
-    atom_to_token = torch.zeros(n_atoms, dtype=torch.int64)
+    ref_pos = torch.zeros(n_atoms, 3, dtype=torch.float32)  # (a, 3)
+    ref_element = torch.zeros(n_atoms, dtype=torch.int64)  # (a,)
+    ref_charge = torch.zeros(n_atoms, dtype=torch.int8)  # (a,)
+    ref_atom_name_chars = torch.zeros(n_atoms, 4, dtype=torch.int64)  # (a, 4)
+    ref_space_uid = torch.zeros(n_atoms, dtype=torch.int64)  # (a,)
+    atom_attention_mask = torch.zeros(n_atoms, dtype=torch.bool)  # (a,)
+    atom_to_token = torch.zeros(n_atoms, dtype=torch.int64)  # (a,)
 
-    for i, (t_idx, name, element, charge, pos) in enumerate(atom_records):
-        ref_pos[i] = torch.tensor(pos, dtype=torch.float32)
-        ref_element[i] = _PROTEIN_ELEMENT_TO_ATOMIC_NUM[element]
-        ref_charge[i] = charge
-        ref_atom_name_chars[i] = torch.tensor(
+    for atom_idx, (token_idx, name, element, charge, pos) in enumerate(
+        atom_records
+    ):
+        ref_pos[atom_idx] = torch.tensor(pos, dtype=torch.float32)  # (3,)
+        ref_element[atom_idx] = _PROTEIN_ELEMENT_TO_ATOMIC_NUM[element]  # ()
+        ref_charge[atom_idx] = charge  # ()
+        ref_atom_name_chars[atom_idx] = torch.tensor(
             _encode_atom_name(name), dtype=torch.int64
-        )
-        ref_space_uid[i] = t_idx
-        atom_attention_mask[i] = True
-        atom_to_token[i] = t_idx
+        )  # (4,)
+        ref_space_uid[atom_idx] = token_idx  # ()
+        atom_attention_mask[atom_idx] = True  # ()
+        atom_to_token[atom_idx] = token_idx  # ()
 
-    token_index = torch.arange(L, dtype=torch.int64)
-    residue_index = torch.arange(L, dtype=torch.int64)
-    asym_id = torch.zeros(L, dtype=torch.int64)
-    sym_id = torch.zeros(L, dtype=torch.int64)
-    entity_id = torch.ones(L, dtype=torch.int64)
-    mol_type = torch.full((L,), MOL_TYPE_PROTEIN, dtype=torch.int64)
-    res_type = torch.tensor(res_type_vals, dtype=torch.int64)
-    input_ids = torch.tensor(input_id_vals, dtype=torch.int64)
-    token_bonds = torch.zeros(L, L, 1, dtype=torch.float32)
-    token_attention_mask = torch.ones(L, dtype=torch.bool)
-    distogram_atom_idx = torch.tensor(distogram_rep_atom_idx, dtype=torch.int64)
+    token_index = torch.arange(n_tokens, dtype=torch.int64)  # (l,)
+    residue_index = torch.arange(n_tokens, dtype=torch.int64)  # (l,)
+    asym_id = torch.zeros(n_tokens, dtype=torch.int64)  # (l,)
+    sym_id = torch.zeros(n_tokens, dtype=torch.int64)  # (l,)
+    entity_id = torch.ones(n_tokens, dtype=torch.int64)  # (l,)
+    mol_type = torch.full(
+        (n_tokens,), MOL_TYPE_PROTEIN, dtype=torch.int64
+    )  # (l,)
+    res_type = torch.tensor(res_type_vals, dtype=torch.int64)  # (l,)
+    input_ids = torch.tensor(input_id_vals, dtype=torch.int64)  # (l,)
+    token_bonds = torch.zeros(
+        n_tokens, n_tokens, 1, dtype=torch.float32
+    )  # (l, l, 1)
+    token_attention_mask = torch.ones(n_tokens, dtype=torch.bool)  # (l,)
+    distogram_atom_idx = torch.tensor(
+        distogram_rep_atom_idx, dtype=torch.int64
+    )  # (l,)
 
-    # Single-sequence MSA: depth 1, row 0 is the sequence itself.
-    msa = res_type.unsqueeze(0)
-    msa_attention_mask = torch.ones(1, L, dtype=torch.bool)
-    has_deletion = torch.zeros(1, L, dtype=torch.bool)
-    deletion_value = torch.zeros(1, L, dtype=torch.float32)
-    deletion_mean = torch.zeros(L, dtype=torch.float32)
+    msa = res_type.unsqueeze(0)  # (1, l), single-sequence MSA
+    msa_attention_mask = torch.ones(1, n_tokens, dtype=torch.bool)  # (1, l)
+    has_deletion = torch.zeros(1, n_tokens, dtype=torch.bool)  # (1, l)
+    deletion_value = torch.zeros(1, n_tokens, dtype=torch.float32)  # (1, l)
+    deletion_mean = torch.zeros(n_tokens, dtype=torch.float32)  # (l,)
 
-    features = {
+    features: dict[str, Tensor] = {
         "token_index": token_index,
         "residue_index": residue_index,
         "asym_id": asym_id,
@@ -154,7 +169,9 @@ def prepare_protein_features(sequence: str) -> dict[str, Tensor]:
         "deletion_value": deletion_value,
         "deletion_mean": deletion_mean,
     }
-    return {k: v.unsqueeze(0) for k, v in features.items()}
+    return {
+        name: tensor.unsqueeze(0) for name, tensor in features.items()
+    }  # each tensor gains a leading batch dimension b=1
 
 
 _RES_TYPE_TO_3LETTER: dict[int, str] = {
@@ -173,53 +190,60 @@ OUTPUT_TO_PDB_FEATURE_KEYS: tuple[str, ...] = (
 )
 
 
-def output_to_pdb(output: dict) -> str:
+def output_to_pdb(output: dict[str, Tensor]) -> str:
     """Render a protein-only ESMFold2 output dict as a PDB string."""
     try:
         from transformers.models.esm.openfold_utils import OFProtein, to_pdb
         from transformers.models.esm.openfold_utils import residue_constants as rc
     except ImportError as exc:
         raise ImportError(
-            "PDB rendering requires the Biohub Transformers fork with "
+            "PDB rendering requires a Transformers installation with "
             "transformers.models.esm.openfold_utils available."
         ) from exc
 
-    coords = output["sample_atom_coords"]
+    coords = output["sample_atom_coords"]  # (b, s, a, 3) or (b_s, a, 3)
     if coords.dim() == 4:
-        coords = coords[:, 0]
-    coords_np = coords.detach().cpu().numpy()[0]
+        coords = coords[:, 0]  # (b, a, 3)
+    coords_np = coords.detach().cpu().numpy()[0]  # (a, 3)
 
-    plddt = output["plddt"].detach().cpu().numpy()[0]
-    atom_to_token = output["atom_to_token"].detach().cpu().numpy()
-    ref_chars = output["ref_atom_name_chars"].detach().cpu().numpy()
-    res_type = output["res_type"].detach().cpu().numpy()
-    token_mask = output["token_attention_mask"].detach().cpu().numpy().astype(bool)
-    atom_mask_in = output["atom_attention_mask"].detach().cpu().numpy().astype(bool)
-    residue_index_arr = output["residue_index"].detach().cpu().numpy()
+    plddt = output["plddt"].detach().cpu().numpy()[0]  # (l,)
+    atom_to_token = output["atom_to_token"].detach().cpu().numpy()  # (b, a)
+    ref_chars = output["ref_atom_name_chars"].detach().cpu().numpy()  # (b, a, 4)
+    res_type = output["res_type"].detach().cpu().numpy()  # (b, l)
+    token_mask = (
+        output["token_attention_mask"].detach().cpu().numpy().astype(bool)
+    )  # (b, l)
+    atom_mask_in = (
+        output["atom_attention_mask"].detach().cpu().numpy().astype(bool)
+    )  # (b, a)
+    residue_index_arr = output["residue_index"].detach().cpu().numpy()  # (b, l)
 
     if atom_to_token.ndim == 2:
-        atom_to_token = atom_to_token[0]
-        ref_chars = ref_chars[0]
-        res_type = res_type[0]
-        token_mask = token_mask[0]
-        atom_mask_in = atom_mask_in[0]
-        residue_index_arr = residue_index_arr[0]
+        atom_to_token = atom_to_token[0]  # (a,)
+        ref_chars = ref_chars[0]  # (a, 4)
+        res_type = res_type[0]  # (l,)
+        token_mask = token_mask[0]  # (l,)
+        atom_mask_in = atom_mask_in[0]  # (a,)
+        residue_index_arr = residue_index_arr[0]  # (l,)
 
-    valid_tokens = np.where(token_mask)[0]
+    valid_tokens = np.where(token_mask)[0]  # (r,)
     n_res = valid_tokens.shape[0]
 
-    aatype = np.full(n_res, rc.restype_order_with_x["X"], dtype=np.int64)
-    for new_idx, token_idx in enumerate(valid_tokens):
-        three = _RES_TYPE_TO_3LETTER.get(int(res_type[token_idx]))
-        if three is not None and three != "UNK":
-            one = rc.restype_3to1.get(three, "X")
-            aatype[new_idx] = rc.restype_order_with_x[one]
+    aatype = np.full(
+        n_res, rc.restype_order_with_x["X"], dtype=np.int64
+    )  # (r,)
+    for output_idx, token_idx in enumerate(valid_tokens):
+        three_letter = _RES_TYPE_TO_3LETTER.get(int(res_type[token_idx]))
+        if three_letter is not None and three_letter != "UNK":
+            one_letter = rc.restype_3to1.get(three_letter, "X")
+            aatype[output_idx] = rc.restype_order_with_x[one_letter]  # ()
 
-    atom_positions = np.zeros((n_res, 37, 3), dtype=np.float32)
-    atom_mask = np.zeros((n_res, 37), dtype=np.float32)
-    b_factors = np.zeros((n_res, 37), dtype=np.float32)
+    atom_positions = np.zeros((n_res, 37, 3), dtype=np.float32)  # (r, 37, 3)
+    atom_mask = np.zeros((n_res, 37), dtype=np.float32)  # (r, 37)
+    b_factors = np.zeros((n_res, 37), dtype=np.float32)  # (r, 37)
     token_to_output_idx = {
-        int(token_idx): i for i, token_idx in enumerate(valid_tokens)
+        int(token_idx): output_idx
+        for output_idx, token_idx in enumerate(valid_tokens)
     }
 
     for atom_idx in range(atom_to_token.shape[0]):
@@ -236,9 +260,9 @@ def output_to_pdb(output: dict) -> str:
         atom37_idx = rc.atom_order.get(atom_name)
         if atom37_idx is None:
             continue
-        atom_positions[output_idx, atom37_idx] = coords_np[atom_idx]
-        atom_mask[output_idx, atom37_idx] = 1.0
-        b_factors[output_idx, atom37_idx] = float(plddt[token_idx])
+        atom_positions[output_idx, atom37_idx] = coords_np[atom_idx]  # (3,)
+        atom_mask[output_idx, atom37_idx] = 1.0  # ()
+        b_factors[output_idx, atom37_idx] = float(plddt[token_idx])  # ()
 
     protein = OFProtein(
         aatype=aatype,

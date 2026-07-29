@@ -1,8 +1,13 @@
 import gc
+import importlib
 import os
 
 import pytest
 import torch
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import NamedTuple
+from transformers import AutoConfig, AutoModel
 
 from minimum_esmfold2 import (
     ESMFold2Config,
@@ -16,8 +21,11 @@ pytestmark = pytest.mark.skipif(
     reason="set RUN_ESMFOLD2_PARITY=1 to run checkpoint/reference parity tests",
 )
 
-REPO_ID = os.environ.get("ESMFOLD2_FAST_REPO", "biohub/ESMFold2-Fast")
-CHECK_KEYS = (
+ESMFOLD2_FAST_REPO_ID = os.environ.get(
+    "ESMFOLD2_FAST_REPO",
+    "biohub/ESMFold2-Fast",
+)
+PARITY_OUTPUT_KEYS = (
     "distogram_logits",
     "sample_atom_coords",
     "plddt",
@@ -27,17 +35,60 @@ CHECK_KEYS = (
 )
 
 
-def _reference_classes():
-    ref_config = pytest.importorskip(
-        "transformers.models.esmfold2.configuration_esmfold2"
-    ).ESMFold2Config
-    ref_model = pytest.importorskip(
-        "transformers.models.esmfold2.modeling_esmfold2"
-    ).ESMFold2Model
-    ref_features = pytest.importorskip(
-        "transformers.models.esmfold2.protein_utils"
-    ).prepare_protein_features
-    return ref_config, ref_model, ref_features
+class ReferenceImplementation(NamedTuple):
+    config_class: type
+    model_class: type
+    prepare_features: Callable[[str], dict[str, torch.Tensor]]
+
+
+def _load_reference_implementation() -> ReferenceImplementation:
+    try:
+        config_class = importlib.import_module(
+            "transformers.models.esmfold2.configuration_esmfold2"
+        ).ESMFold2Config
+        model_class = importlib.import_module(
+            "transformers.models.esmfold2.modeling_esmfold2"
+        ).ESMFold2Model
+        prepare_features = importlib.import_module(
+            "transformers.models.esmfold2.protein_utils"
+        ).prepare_protein_features
+    except ModuleNotFoundError as error:
+        raise RuntimeError(
+            "Reference parity requires the pinned Biohub Transformers fork; "
+            "the production package intentionally uses stock Transformers."
+        ) from error
+    return ReferenceImplementation(config_class, model_class, prepare_features)
+
+
+def _make_lm_hidden_states(
+    sequence_length: int,
+    device: torch.device,
+) -> torch.Tensor:
+    generator = torch.Generator(device=device).manual_seed(20260708)
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    return torch.randn(
+        (1, sequence_length, 81, 2560),  # (b, l, 81 hidden-state snapshots, d)
+        generator=generator,
+        device=device,
+        dtype=dtype,
+    )
+
+
+def _assert_clean_loading_info(loading_info: Mapping[str, list[str]]) -> None:
+    assert loading_info["missing_keys"] == []
+    assert loading_info["unexpected_keys"] == []
+    assert loading_info["mismatched_keys"] == []
+
+
+def _assert_matching_state_dicts(
+    local_state_dict: Mapping[str, torch.Tensor],
+    reference_state_dict: Mapping[str, torch.Tensor],
+) -> None:
+    assert set(local_state_dict) == set(reference_state_dict)
+    for key, local_parameter in local_state_dict.items():
+        reference_parameter = reference_state_dict[key]
+        assert local_parameter.shape == reference_parameter.shape
+        assert torch.equal(local_parameter, reference_parameter), key
 
 
 def _deterministic_device() -> torch.device:
@@ -62,81 +113,83 @@ def _runtime_supports_fp8_esmc() -> bool:
     return torch.cuda.get_device_capability(0) >= (9, 0)
 
 
-def test_config_parity_with_official_fast_config():
-    ref_config, _, _ = _reference_classes()
+def test_config_parity_with_official_fast_config() -> None:
+    reference_implementation = _load_reference_implementation()
 
-    minimal = ESMFold2Config.from_pretrained(REPO_ID).to_dict()
-    reference = ref_config.from_pretrained(REPO_ID).to_dict()
+    local_config = ESMFold2Config.from_pretrained(ESMFOLD2_FAST_REPO_ID).to_dict()
+    reference_config = reference_implementation.config_class.from_pretrained(
+        ESMFOLD2_FAST_REPO_ID
+    ).to_dict()
     for transient_key in ("_name_or_path", "transformers_version"):
-        minimal.pop(transient_key, None)
-        reference.pop(transient_key, None)
+        local_config.pop(transient_key, None)
+        reference_config.pop(transient_key, None)
 
-    assert minimal == reference
+    assert local_config == reference_config
 
 
-def test_checkpoint_loads_with_official_state_dict_names_and_values():
-    _, ref_model, _ = _reference_classes()
+def test_checkpoint_loads_with_official_state_dict_names_and_values() -> None:
+    reference_implementation = _load_reference_implementation()
 
-    minimal, min_info = ESMFold2Model.from_pretrained(
-        REPO_ID,
+    local_model, local_loading_info = ESMFold2Model.from_pretrained(
+        ESMFOLD2_FAST_REPO_ID,
         load_esmc=False,
         output_loading_info=True,
     )
-    reference, ref_info = ref_model.from_pretrained(
-        REPO_ID,
-        load_esmc=False,
-        output_loading_info=True,
+    reference_model, reference_loading_info = (
+        reference_implementation.model_class.from_pretrained(
+            ESMFOLD2_FAST_REPO_ID,
+            load_esmc=False,
+            output_loading_info=True,
+        )
     )
 
-    for info in (min_info, ref_info):
-        assert info["missing_keys"] == []
-        assert info["unexpected_keys"] == []
-        assert info["mismatched_keys"] == []
-
-    min_state = minimal.state_dict()
-    ref_state = reference.state_dict()
-    assert set(min_state) == set(ref_state)
-    for key in min_state:
-        assert min_state[key].shape == ref_state[key].shape
-        assert torch.equal(min_state[key], ref_state[key]), key
+    _assert_clean_loading_info(local_loading_info)
+    _assert_clean_loading_info(reference_loading_info)
+    _assert_matching_state_dicts(
+        local_model.state_dict(),
+        reference_model.state_dict(),
+    )
 
 
-def test_feature_parity_with_official_protein_helper():
-    _, _, ref_features = _reference_classes()
-    cases = (
+def test_feature_parity_with_official_protein_helper() -> None:
+    reference_implementation = _load_reference_implementation()
+    sequences = (
         "ACD",
         "AXZ",
         "ACDEFGHIKLMNPQRSTVWY",
         "MSTNPKPQRKTKRNTNRRPQDVKFPGGGQIVGGVYLLPRRGPRLGVRATRKTSERSQPRGRRQPIPKAR",
     )
 
-    for sequence in cases:
-        minimal = prepare_protein_features(sequence)
-        reference = ref_features(sequence)
-        assert set(minimal) == set(reference)
-        for key in minimal:
-            assert torch.equal(minimal[key], reference[key]), (sequence, key)
+    for sequence in sequences:
+        local_features = prepare_protein_features(sequence)
+        reference_features = reference_implementation.prepare_features(sequence)
+        assert set(local_features) == set(reference_features)
+        for key, local_feature in local_features.items():
+            assert torch.equal(local_feature, reference_features[key]), (sequence, key)
 
 
-def test_forward_parity_with_official_model():
-    _, ref_model, _ = _reference_classes()
+def test_forward_parity_with_official_model() -> None:
+    reference_implementation = _load_reference_implementation()
     device = _deterministic_device()
     sequence = "ACDE"
-    features = {k: v.to(device) for k, v in prepare_protein_features(sequence).items()}
-    generator = torch.Generator(device=device).manual_seed(20260708)
-    lm_hidden_states = torch.randn(
-        (1, len(sequence), 81, 2560),
-        generator=generator,
-        device=device,
-        dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-    )
+    features = {
+        key: value.to(device)
+        for key, value in prepare_protein_features(sequence).items()
+    }
+    lm_hidden_states = _make_lm_hidden_states(len(sequence), device)
     settings = (
         {"num_loops": 1, "num_sampling_steps": 2},
         {"num_sampling_steps": 4},
     )
 
-    def run(model_cls, forward_kwargs):
-        model = model_cls.from_pretrained(REPO_ID, load_esmc=False).to(device).eval()
+    def run_forward(
+        model_class: type,
+        forward_kwargs: dict[str, int],
+    ) -> dict[str, torch.Tensor]:
+        model = model_class.from_pretrained(
+            ESMFOLD2_FAST_REPO_ID,
+            load_esmc=False,
+        ).to(device).eval()
         torch.manual_seed(1234)
         if device.type == "cuda":
             torch.cuda.manual_seed_all(1234)
@@ -147,21 +200,32 @@ def test_forward_parity_with_official_model():
                 num_diffusion_samples=1,
                 **forward_kwargs,
             )
-        result = {key: output[key].detach().float().cpu() for key in CHECK_KEYS}
+        cpu_outputs = {
+            key: output[key].detach().float().cpu()
+            for key in PARITY_OUTPUT_KEYS
+        }
         del model, output
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        return result
+        return cpu_outputs
 
     for forward_kwargs in settings:
-        minimal = run(ESMFold2Model, forward_kwargs)
-        reference = run(ref_model, forward_kwargs)
-        for key in CHECK_KEYS:
-            assert torch.allclose(minimal[key], reference[key], atol=1e-4, rtol=1e-4), (
+        local_outputs = run_forward(ESMFold2Model, forward_kwargs)
+        reference_outputs = run_forward(
+            reference_implementation.model_class,
+            forward_kwargs,
+        )
+        for key in PARITY_OUTPUT_KEYS:
+            assert torch.allclose(
+                local_outputs[key],
+                reference_outputs[key],
+                atol=1e-4,
+                rtol=1e-4,
+            ), (
                 forward_kwargs,
                 key,
-                (minimal[key] - reference[key]).abs().max().item(),
+                (local_outputs[key] - reference_outputs[key]).abs().max().item(),
             )
 
 
@@ -169,10 +233,12 @@ def test_forward_parity_with_official_model():
     os.environ.get("RUN_ESMFOLD2_FULL_ESMC") != "1",
     reason="set RUN_ESMFOLD2_FULL_ESMC=1 to load ESMC-6B for end-to-end parity",
 )
-def test_full_esmc_backed_infer_protein_parity():
+def test_full_esmc_backed_infer_protein_parity() -> None:
     if not _runtime_supports_fp8_esmc():
-        pytest.skip("ESMC FP8 parity requires Hopper/H100-class GPU and transformer_engine")
-    _, ref_model, _ = _reference_classes()
+        pytest.skip(
+            "ESMC FP8 parity requires Hopper/H100-class GPU and transformer_engine"
+        )
+    reference_implementation = _load_reference_implementation()
     device = _deterministic_device()
     sequence = "ACD"
     forward_kwargs = {
@@ -181,9 +247,9 @@ def test_full_esmc_backed_infer_protein_parity():
         "num_sampling_steps": 2,
     }
 
-    def run(model_cls):
-        model = model_cls.from_pretrained(
-            REPO_ID,
+    def run_end_to_end(model_class: type) -> dict[str, torch.Tensor]:
+        model = model_class.from_pretrained(
+            ESMFOLD2_FAST_REPO_ID,
             load_esmc=False,
         ).to(device).eval()
         model.load_esmc(model.config.esmc_id, precision="fp8")
@@ -192,32 +258,39 @@ def test_full_esmc_backed_infer_protein_parity():
             torch.cuda.manual_seed_all(1234)
         with torch.inference_mode():
             output = model.infer_protein(sequence, **forward_kwargs)
-        result = {key: output[key].detach().float().cpu() for key in CHECK_KEYS}
+        cpu_outputs = {
+            key: output[key].detach().float().cpu()
+            for key in PARITY_OUTPUT_KEYS
+        }
         del model, output
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        return result
+        return cpu_outputs
 
-    minimal = run(ESMFold2Model)
-    reference = run(ref_model)
-    for key in CHECK_KEYS:
-        assert torch.allclose(minimal[key], reference[key], atol=1e-4, rtol=1e-4), (
+    local_outputs = run_end_to_end(ESMFold2Model)
+    reference_outputs = run_end_to_end(reference_implementation.model_class)
+    for key in PARITY_OUTPUT_KEYS:
+        assert torch.allclose(
+            local_outputs[key],
+            reference_outputs[key],
+            atol=1e-4,
+            rtol=1e-4,
+        ), (
             key,
-            (minimal[key] - reference[key]).abs().max().item(),
+            (local_outputs[key] - reference_outputs[key]).abs().max().item(),
         )
 
 
-def test_hf_roundtrip_and_auto_model_registration(tmp_path):
-    from transformers import AutoConfig, AutoModel
-
-    model = ESMFold2Model.from_pretrained(REPO_ID, load_esmc=False).eval()
+def test_hf_roundtrip_and_auto_model_registration(tmp_path: Path) -> None:
+    model = ESMFold2Model.from_pretrained(
+        ESMFOLD2_FAST_REPO_ID,
+        load_esmc=False,
+    ).eval()
     model.save_pretrained(tmp_path)
 
     reloaded = ESMFold2Model.from_pretrained(tmp_path, load_esmc=False).eval()
-    assert set(model.state_dict()) == set(reloaded.state_dict())
-    for key in model.state_dict():
-        assert torch.equal(model.state_dict()[key], reloaded.state_dict()[key]), key
+    _assert_matching_state_dicts(model.state_dict(), reloaded.state_dict())
 
     register_with_transformers()
     auto_config = AutoConfig.from_pretrained(tmp_path)
@@ -226,17 +299,14 @@ def test_hf_roundtrip_and_auto_model_registration(tmp_path):
     assert isinstance(auto_model, ESMFold2Model)
 
 
-def test_infer_protein_as_pdb_smoke():
+def test_infer_protein_as_pdb_smoke() -> None:
     device = _deterministic_device()
     sequence = "ACDE"
-    model = ESMFold2Model.from_pretrained(REPO_ID, load_esmc=False).to(device).eval()
-    generator = torch.Generator(device=device).manual_seed(20260708)
-    lm_hidden_states = torch.randn(
-        (1, len(sequence), 81, 2560),
-        generator=generator,
-        device=device,
-        dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-    )
+    model = ESMFold2Model.from_pretrained(
+        ESMFOLD2_FAST_REPO_ID,
+        load_esmc=False,
+    ).to(device).eval()
+    lm_hidden_states = _make_lm_hidden_states(len(sequence), device)
 
     pdb = model.infer_protein_as_pdb(
         sequence,

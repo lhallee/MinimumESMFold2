@@ -42,8 +42,6 @@ RUN pip install --upgrade pip setuptools wheel && \
         torch==${TORCH_VERSION} \
         torchvision==${TORCHVISION_VERSION} \
         --index-url https://download.pytorch.org/whl/${TORCH_CUDA_INDEX} && \
-    pip install --no-deps \
-        git+https://github.com/Biohub/transformers.git@3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf && \
     pip install \
         accelerate \
         hf_transfer \
@@ -51,6 +49,7 @@ RUN pip install --upgrade pip setuptools wheel && \
         numpy \
         pytest \
         safetensors \
+        "transformers>=4.57.6,<4.58" \
         "transformer-engine[pytorch]" && \
     pip install --no-deps -e .
 

@@ -15,7 +15,7 @@ MAX_CHARS: int = 4
 XYZ_DIMS: int = 3
 MAX_ATOMIC_NUMBER: int = 128
 
-"""Input atom feature dim: xyz + charge + space uid + element one-hot + name chars."""
+# xyz + charge + atom mask + element one-hot + atom-name characters.
 ATOM_FEATURE_DIM: int = (
     XYZ_DIMS + 1 + 1 + MAX_ATOMIC_NUMBER + CHAR_VOCAB_SIZE * MAX_CHARS
 )
@@ -23,18 +23,13 @@ ATOM_FEATURE_DIM: int = (
 NUM_RES_TYPES: int = 33
 EPS: float = 1e-5
 CONFIDENCE_EPS: float = 1e-6
+# Caps peak memory in triangle and pair-transition operations. Override with
+# ``model.set_chunk_size(...)``; ``None`` is faster for short sequences.
 DEFAULT_PAIR_CHUNK_SIZE: int = 64
 NONPOLYMER_ID: int = 4
 
-"""Default token-axis chunk for triangle, OPM, and pair-transition L^2 ops.
-
-The chunk caps peak memory so L ~= 2k folds on an 80 GB GPU. Override through
-``model.set_chunk_size(...)``; pass ``None`` to disable chunking for shorter
-sequences where unchunked execution is faster.
-"""
-
-MOL_TYPE_PROTEIN = 0
-PROTEIN_UNK_RES_TYPE = 22
+MOL_TYPE_PROTEIN: int = 0
+PROTEIN_UNK_RES_TYPE: int = 22
 
 PROTEIN_RESIDUE_TO_RES_TYPE: dict[str, int] = {
     "ALA": 2,
@@ -363,12 +358,12 @@ PROTEIN_REF_POS: dict[str, dict[str, tuple[float, float, float]]] = {
     },
 }
 
-"""Protonated nitrogens at physiological pH for the protein subset."""
+# Protonated nitrogens at physiological pH for the protein subset.
 PROTEIN_CHARGED_ATOMS: dict[tuple[str, str], int] = {
     ("LYS", "NZ"): 1,
     ("ARG", "NH2"): 1,
     ("HIS", "ND1"): 1,
 }
 
-"""Only the elements that appear in canonical protein heavy atoms."""
+# Only elements present in canonical protein heavy atoms.
 _PROTEIN_ELEMENT_TO_ATOMIC_NUM: dict[str, int] = {"C": 6, "N": 7, "O": 8, "S": 16}

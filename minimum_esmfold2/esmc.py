@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-
 import torch
 import torch.nn as nn
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 try:
     import transformer_engine.pytorch as te  # type: ignore[import]
@@ -61,39 +61,110 @@ def validate_esmc_fp8_runtime(device: torch.device) -> None:
 def convert_te_modules_to_fp8_inplace(module: nn.Module) -> None:
     """Re-init each TE module through ``quantized_model_init`` for FP8 weights.
 
-    Call inside ``torch.no_grad()`` after loading the BF16 ESMC checkpoint. This
-    covers ``nn.Linear``, ``te.Linear``, ``te.LayerNormLinear``, and
-    ``te.LayerNormMLP``.
+    Call inside ``torch.no_grad()`` after loading the BF16 ESMC checkpoint. The
+    plain local ESMC LayerNorm/QKV and LayerNorm/SwiGLU sequences are fused
+    into ``te.LayerNormLinear`` and ``te.LayerNormMLP`` respectively. Remaining
+    ``nn.Linear`` and existing TransformerEngine modules are converted in
+    place as well.
     """
     if not TE_AVAILABLE:
         raise RuntimeError("transformer_engine is not available; cannot use fp8.")
     from transformer_engine.pytorch import quantized_model_init  # type: ignore[import]
 
-    def _walk(mod: nn.Module) -> None:
-        for name, child in list(mod.named_children()):
-            replaced = False
-            if isinstance(child, nn.Linear):
-                in_f, out_f = child.in_features, child.out_features
-                has_bias = child.bias is not None
-                device = child.weight.device
-                dtype = child.weight.dtype
-                w = child.weight.data
-                b = child.bias.data if has_bias else None
-                setattr(mod, name, nn.Identity())
+    def _is_layernorm_linear(child: nn.Module) -> bool:
+        return (
+            isinstance(child, nn.Sequential)
+            and len(child) == 2
+            and isinstance(child[0], nn.LayerNorm)
+            and isinstance(child[1], nn.Linear)
+        )
+
+    def _is_layernorm_swiglu(child: nn.Module) -> bool:
+        return (
+            isinstance(child, nn.Sequential)
+            and len(child) == 4
+            and isinstance(child[0], nn.LayerNorm)
+            and isinstance(child[1], nn.Linear)
+            and isinstance(child[3], nn.Linear)
+            and child[1].out_features == 2 * child[3].in_features
+        )
+
+    def _replace_children(parent: nn.Module) -> None:
+        for name, child in list(parent.named_children()):
+            replacement: nn.Module | None = None
+            if _is_layernorm_linear(child):
+                layer_norm: nn.LayerNorm = child[0]  # type: ignore[index]
+                linear: nn.Linear = child[1]  # type: ignore[index]
+                module_state = {
+                    "layer_norm_weight": layer_norm.weight.detach().clone(),
+                    "layer_norm_bias": layer_norm.bias.detach().clone(),
+                    "weight": linear.weight.detach().clone(),
+                }
+                device = linear.weight.device
+                dtype = linear.weight.dtype
+                setattr(parent, name, nn.Identity())
                 del child
                 torch.cuda.empty_cache()
                 with quantized_model_init(enabled=True):
-                    new_mod = te.Linear(  # type: ignore[union-attr]
-                        in_f, out_f, bias=has_bias, params_dtype=dtype
+                    replacement = te.LayerNormLinear(  # type: ignore[union-attr]
+                        linear.in_features,
+                        linear.out_features,
+                        bias=False,
+                        params_dtype=dtype,
                     ).to(device)
-                new_mod.weight.quantize_(w)  # type: ignore[attr-defined,operator]
+                replacement.load_state_dict(module_state, strict=False)
+            elif _is_layernorm_swiglu(child):
+                layer_norm = child[0]  # type: ignore[index]
+                fc1 = child[1]  # type: ignore[index]
+                fc2 = child[3]  # type: ignore[index]
+                module_state = {
+                    "layer_norm_weight": layer_norm.weight.detach().clone(),
+                    "layer_norm_bias": layer_norm.bias.detach().clone(),
+                    "fc1_weight": fc1.weight.detach().clone(),
+                    "fc2_weight": fc2.weight.detach().clone(),
+                }
+                device = fc1.weight.device
+                dtype = fc1.weight.dtype
+                setattr(parent, name, nn.Identity())
+                del child
+                torch.cuda.empty_cache()
+                with quantized_model_init(enabled=True):
+                    replacement = te.LayerNormMLP(  # type: ignore[union-attr]
+                        hidden_size=fc1.in_features,
+                        ffn_hidden_size=fc2.in_features,
+                        bias=False,
+                        activation="swiglu",
+                        params_dtype=dtype,
+                    ).to(device)
+                replacement.load_state_dict(module_state, strict=False)
+            elif isinstance(child, nn.Linear):
+                in_features = child.in_features
+                out_features = child.out_features
+                has_bias = child.bias is not None
+                device = child.weight.device
+                dtype = child.weight.dtype
+                weight = child.weight.data
+                bias = child.bias.data if has_bias else None
+                setattr(parent, name, nn.Identity())
+                del child
+                torch.cuda.empty_cache()
+                with quantized_model_init(enabled=True):
+                    replacement = te.Linear(  # type: ignore[union-attr]
+                        in_features,
+                        out_features,
+                        bias=has_bias,
+                        params_dtype=dtype,
+                    ).to(device)
+                replacement.weight.quantize_(  # type: ignore[attr-defined,operator]
+                    weight
+                )
                 if has_bias:
-                    assert b is not None
-                    new_mod.bias.data.copy_(b)  # type: ignore[union-attr]
-                del w, b
-                replaced = True
+                    assert bias is not None
+                    replacement.bias.data.copy_(bias)  # type: ignore[union-attr]
+                del weight, bias
             elif isinstance(child, te.Linear):  # type: ignore[union-attr]
-                in_f, out_f = child.in_features, child.out_features
+                in_features = child.in_features
+                out_features = child.out_features
                 has_bias = child.bias is not None
                 device = child.weight.device
                 dtype = (
@@ -101,44 +172,61 @@ def convert_te_modules_to_fp8_inplace(module: nn.Module) -> None:
                     if not hasattr(child.weight, "_data")
                     else torch.bfloat16
                 )
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
-                setattr(mod, name, nn.Identity())
+                module_state = {
+                    key: value.detach().clone()
+                    for key, value in child.state_dict().items()
+                }
+                setattr(parent, name, nn.Identity())
                 del child
                 torch.cuda.empty_cache()
                 with quantized_model_init(enabled=True):
-                    new_mod = te.Linear(  # type: ignore[union-attr]
-                        in_f,
-                        out_f,
+                    replacement = te.Linear(  # type: ignore[union-attr]
+                        in_features,
+                        out_features,
                         bias=has_bias,
                         params_dtype=dtype,  # type: ignore[arg-type]
                     ).to(device)  # type: ignore[arg-type]
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
-            elif hasattr(te, "LayerNormLinear") and isinstance(  # type: ignore[union-attr]
-                child, te.LayerNormLinear  # type: ignore[union-attr]
+                replacement.load_state_dict(module_state, strict=False)
+            elif (
+                hasattr(te, "LayerNormLinear")
+                and isinstance(  # type: ignore[union-attr]
+                    child,
+                    te.LayerNormLinear,  # type: ignore[union-attr]
+                )
             ):
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
+                module_state = {
+                    key: value.detach().clone()
+                    for key, value in child.state_dict().items()
+                }
                 hidden_size = child.in_features
                 out_features = child.out_features
                 has_bias = child.use_bias
                 device = next(child.parameters()).device
-                setattr(mod, name, nn.Identity())
+                setattr(parent, name, nn.Identity())
                 del child
                 torch.cuda.empty_cache()
                 with quantized_model_init(enabled=True):
-                    new_mod = te.LayerNormLinear(  # type: ignore[union-attr]
+                    replacement = te.LayerNormLinear(  # type: ignore[union-attr]
                         hidden_size,
                         out_features,
                         bias=has_bias,
                         params_dtype=torch.bfloat16,
                     ).to(device)
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
-            elif hasattr(te, "LayerNormMLP") and isinstance(  # type: ignore[union-attr]
-                child, te.LayerNormMLP  # type: ignore[union-attr]
+                replacement.load_state_dict(module_state, strict=False)
+            elif (
+                hasattr(te, "LayerNormMLP")
+                and isinstance(  # type: ignore[union-attr]
+                    child,
+                    te.LayerNormMLP,  # type: ignore[union-attr]
+                )
             ):
-                state = {k: v.detach().clone() for k, v in child.state_dict().items()}
-                fc1_weight: torch.Tensor = child.fc1_weight  # type: ignore[attr-defined]
+                module_state = {
+                    key: value.detach().clone()
+                    for key, value in child.state_dict().items()
+                }
+                fc1_weight: torch.Tensor = (
+                    child.fc1_weight  # type: ignore[attr-defined]
+                )
                 hidden_size = int(fc1_weight.shape[1])
                 ffn_hidden_size = int(fc1_weight.shape[0]) // 2
                 has_bias = (
@@ -146,33 +234,32 @@ def convert_te_modules_to_fp8_inplace(module: nn.Module) -> None:
                     and child.fc1_bias is not None  # type: ignore[attr-defined]
                 )
                 device = fc1_weight.device
-                setattr(mod, name, nn.Identity())
+                setattr(parent, name, nn.Identity())
                 del child
                 torch.cuda.empty_cache()
                 with quantized_model_init(enabled=True):
-                    new_mod = te.LayerNormMLP(  # type: ignore[union-attr]
+                    replacement = te.LayerNormMLP(  # type: ignore[union-attr]
                         hidden_size=hidden_size,
                         ffn_hidden_size=ffn_hidden_size,
                         bias=has_bias,
                         activation="swiglu",
                         params_dtype=torch.bfloat16,
                     ).to(device)  # type: ignore[arg-type]
-                new_mod.load_state_dict(state, strict=False)
-                replaced = True
+                replacement.load_state_dict(module_state, strict=False)
 
-            if replaced:
-                new_mod.eval().requires_grad_(False)
-                setattr(mod, name, new_mod)
+            if replacement is not None:
+                replacement.eval().requires_grad_(False)
+                setattr(parent, name, replacement)
                 torch.cuda.empty_cache()
             else:
-                _walk(child)
+                _replace_children(child)
 
-    _walk(module)
+    _replace_children(module)
     torch.cuda.empty_cache()
 
 
 @contextmanager
-def lm_precision_context(fp8: bool):
+def lm_precision_context(fp8: bool) -> Iterator[None]:
     """Use BF16 LM activations, with TE FP8 autocast when requested.
 
     ``te.autocast`` keeps ``te.Linear`` outputs in BF16 instead of the FP32
@@ -185,7 +272,10 @@ def lm_precision_context(fp8: bool):
                 amax_history_len=1,
                 amax_compute_algo="most_recent",
             )
-            with te.autocast(enabled=True, recipe=fp8_recipe):  # type: ignore[union-attr]
+            with te.autocast(  # type: ignore[union-attr]
+                enabled=True,
+                recipe=fp8_recipe,
+            ):
                 yield
         else:
             yield

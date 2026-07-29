@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from typing import Any, TypeVar
 
 from transformers.configuration_utils import PretrainedConfig
 
 
 _DEFAULT_ESMC_HF_REPO = "biohub/ESMC-6B"
+_ConfigT = TypeVar("_ConfigT")
 
 
 @dataclass
@@ -66,7 +68,7 @@ class AtomAttentionConfig:
     n_heads: int = 4
     swa_window_size: int = 128
     expansion_ratio: int = 2
-    # 3D RoPE config
+    # Frequencies and active dimensions for atom-level 3D RoPE.
     spatial_rope_base_frequency: float = 20.0
     n_spatial_rope_pairs_per_axis: int = 2
     n_uid_rope_pairs: int = 10
@@ -85,7 +87,7 @@ class InputsEmbedderConfig:
     d_inputs: int = 451
     atom_encoder: AtomAttentionConfig = field(default_factory=AtomAttentionConfig)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if isinstance(self.atom_encoder, dict):
             self.atom_encoder = AtomAttentionConfig(**self.atom_encoder)
 
@@ -134,7 +136,7 @@ class DiffusionStructureHeadConfig:
     inference_p: float = 8.0
     inference_num_steps: int = 68
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if isinstance(self.diffusion_module, dict):
             self.diffusion_module = DiffusionModuleConfig(**self.diffusion_module)
 
@@ -152,12 +154,9 @@ class ConfidenceHeadConfig:
         default_factory=lambda: FoldingTrunkConfig(n_layers=4)
     )
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if isinstance(self.folding_trunk, dict):
             self.folding_trunk = FoldingTrunkConfig(**self.folding_trunk)
-
-
-# Top-level config
 
 
 class ESMFold2Config(PretrainedConfig):
@@ -220,7 +219,7 @@ class ESMFold2Config(PretrainedConfig):
 
     model_type = "esmfold2"
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
         self.type: str = kwargs.get("type", "release")
@@ -230,7 +229,6 @@ class ESMFold2Config(PretrainedConfig):
                 f"got {self.type!r}"
             )
 
-        # Top-level scalar fields
         self.d_single: int = kwargs.get("d_single", 384)
         self.d_pair: int = kwargs.get("d_pair", 256)
         self.n_relative_residx_bins: int = kwargs.get("n_relative_residx_bins", 32)
@@ -250,12 +248,14 @@ class ESMFold2Config(PretrainedConfig):
         # Required: every shipped HF export must name its ESMC backbone.
         self.esmc_id: str = kwargs.get("esmc_id", _DEFAULT_ESMC_HF_REPO)
 
-        def _init_nested(cls, val):
-            if isinstance(val, cls):
-                return val
-            if isinstance(val, dict):
-                return cls(**val)
-            return cls()
+        def _init_nested(
+            config_class: type[_ConfigT], value: object
+        ) -> _ConfigT:
+            if isinstance(value, config_class):
+                return value
+            if isinstance(value, dict):
+                return config_class(**value)
+            return config_class()
 
         self.inputs = _init_nested(InputsEmbedderConfig, kwargs.get("inputs"))
         self.folding_trunk = _init_nested(
@@ -276,7 +276,7 @@ class ESMFold2Config(PretrainedConfig):
             kwargs.get("msa_encoder_overwrite", True)
         )
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, Any]:
         output = super().to_dict()
         output["inputs"] = asdict(self.inputs)
         output["folding_trunk"] = asdict(self.folding_trunk)

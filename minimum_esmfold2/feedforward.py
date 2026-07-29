@@ -18,17 +18,18 @@ class TransitionLayer(nn.Module):
 
     def __init__(self, d_model: int, n: int, eps: float = 1e-5) -> None:
         super().__init__()
-        hidden = n * d_model
+        hidden = n * d_model  # d_hidden
         self.norm = nn.LayerNorm(d_model, eps=eps)
         self.a_proj = nn.Linear(d_model, hidden, bias=False)
         self.b_proj = nn.Linear(d_model, hidden, bias=False)
         self.out_proj = nn.Linear(hidden, d_model, bias=False)
 
     def forward(self, x: Tensor) -> Tensor:
-        x = self.norm(x)
-        a = self.a_proj(x)
-        b = self.b_proj(x)
-        return self.out_proj(F.silu(a) * b)
+        # x: (..., d_model)
+        x = self.norm(x)  # (..., d_model)
+        a = self.a_proj(x)  # (..., n * d_model)
+        b = self.b_proj(x)  # (..., n * d_model)
+        return self.out_proj(F.silu(a) * b)  # (..., d_model)
 
 
 class AdaptiveLayerNorm(nn.Module):
@@ -39,14 +40,21 @@ class AdaptiveLayerNorm(nn.Module):
         self.d_model = d_model
         self.d_cond = d_cond
         self.eps = eps
-        self.s_scale = nn.Parameter(torch.ones(d_cond))
+        self.s_scale = nn.Parameter(torch.ones(d_cond))  # (d_cond,)
         self.s_gate = nn.Linear(d_cond, d_model, bias=True)
         self.s_shift = nn.Linear(d_cond, d_model, bias=False)
 
     def forward(self, a: Tensor, s: Tensor) -> Tensor:
-        a_norm = F.layer_norm(a, (self.d_model,), None, None, self.eps)
-        s_norm = F.layer_norm(s, (self.d_cond,), self.s_scale, None, self.eps)
-        return torch.sigmoid(self.s_gate(s_norm)) * a_norm + self.s_shift(s_norm)
+        # a: (..., d_model); s: (..., d_cond)
+        a_norm = F.layer_norm(
+            a, (self.d_model,), None, None, self.eps
+        )  # (..., d_model)
+        s_norm = F.layer_norm(
+            s, (self.d_cond,), self.s_scale, None, self.eps
+        )  # (..., d_cond)
+        return (
+            torch.sigmoid(self.s_gate(s_norm)) * a_norm + self.s_shift(s_norm)
+        )  # (..., d_model)
 
 
 class FourierEmbedding(nn.Module):
@@ -58,16 +66,17 @@ class FourierEmbedding(nn.Module):
     def __init__(self, c: int) -> None:
         super().__init__()
         self.c = c
-        self.register_buffer("w", torch.randn(c))
-        self.register_buffer("b", torch.randn(c))
+        self.register_buffer("w", torch.randn(c))  # (c,)
+        self.register_buffer("b", torch.randn(c))  # (c,)
 
     def forward(self, t_hat: Tensor) -> Tensor:
-        t = torch.as_tensor(t_hat, device=self.w.device, dtype=self.w.dtype).reshape(-1)
+        # t_hat: (...); w, b: (c,)
+        t = torch.as_tensor(
+            t_hat, device=self.w.device, dtype=self.w.dtype
+        ).reshape(-1)  # (n,)
         return torch.cos(
             2.0 * torch.pi * (t[:, None] * self.w[None, :] + self.b[None, :])
-        )
-
-
+        )  # (n, c)
 
 
 class SwiGLU(nn.Module):
@@ -87,10 +96,13 @@ class SwiGLU(nn.Module):
         self.hidden_features = hidden_features
 
     def forward(self, x: Tensor) -> Tensor:
-        x12 = self.w12(x)
-        x1, x2 = x12.split(self.hidden_features, dim=-1)
-        hidden = F.silu(x1) * x2
-        return self.w3(hidden)
+        # x: (..., in_features)
+        x12 = self.w12(x)  # (..., 2 * hidden_features)
+        x1, x2 = x12.split(
+            self.hidden_features, dim=-1
+        )  # each (..., hidden_features)
+        hidden = F.silu(x1) * x2  # (..., hidden_features)
+        return self.w3(hidden)  # (..., out_features)
 
 
 class SwiGLUMLP(SwiGLU):
@@ -110,14 +122,17 @@ class SwiGLUFFN(nn.Module):
 
     def __init__(self, d_model: int, expansion_ratio: int = 2) -> None:
         super().__init__()
-        hidden_size = ((expansion_ratio * (d_model // 3) * 2) + 255) // 256 * 256
+        hidden_size = (
+            (expansion_ratio * (d_model // 3) * 2) + 255
+        ) // 256 * 256  # d_hidden
         self.w_up = nn.Linear(d_model, 2 * hidden_size, bias=False)
         self.w_down = nn.Linear(hidden_size, d_model, bias=False)
 
     def forward(self, x: Tensor) -> Tensor:
-        x = x.to(self.w_up.weight.dtype)
-        x1, x2 = self.w_up(x).chunk(2, dim=-1)
-        return self.w_down(F.silu(x1) * x2)
+        # x: (..., d_model)
+        x = x.to(self.w_up.weight.dtype)  # (..., d_model)
+        x1, x2 = self.w_up(x).chunk(2, dim=-1)  # each (..., hidden_size)
+        return self.w_down(F.silu(x1) * x2)  # (..., d_model)
 
 
 class ConditionedTransitionBlock(nn.Module):
@@ -132,7 +147,7 @@ class ConditionedTransitionBlock(nn.Module):
     ) -> None:
         super().__init__()
         d_cond = d_cond or d_model
-        hidden = transition_multiplier * d_model
+        hidden = transition_multiplier * d_model  # d_hidden
 
         if use_conditioning:
             self.adaln = AdaptiveLayerNorm(d_model, d_cond, eps=1e-5)
@@ -146,18 +161,22 @@ class ConditionedTransitionBlock(nn.Module):
         self.lin_out = nn.Linear(hidden, d_model, bias=False)
 
     def forward(self, a: Tensor, s: Tensor | None) -> Tensor:
+        # a: (..., d_model); s: (..., d_cond) or None
         if s is not None:
-            x = self.adaln(a, s)
+            x = self.adaln(a, s)  # (..., d_model)
         else:
-            x = self.pre_norm(a)
+            x = self.pre_norm(a)  # (..., d_model)
 
-        swish_a, swish_b = self.lin_swish(x).chunk(2, dim=-1)
-        b = F.silu(swish_a) * swish_b
-        out = self.lin_out(b)
+        swish_a, swish_b = self.lin_swish(x).chunk(
+            2, dim=-1
+        )  # each (..., hidden)
+        hidden = F.silu(swish_a) * swish_b  # (..., hidden)
+        out = self.lin_out(hidden)  # (..., d_model)
 
         if s is not None:
-            out = torch.sigmoid(self.output_gate(s)) * out
-        return out
+            out = torch.sigmoid(self.output_gate(s)) * out  # (..., d_model)
+        return out  # (..., d_model)
+
 
 class Transition(nn.Module):
     """LayerNorm + SwiGLU feed-forward residual on the pair representation."""
@@ -178,12 +197,16 @@ class Transition(nn.Module):
             )
 
     def forward(self, x: Tensor) -> Tensor:
+        # x: (b, l, l, d_model)
         if self._chunk_size is None or x.shape[1] <= self._chunk_size:
-            return x + self.ffn(self.norm(x))
-        out_list: list[Tensor] = []
-        for s in range(0, x.shape[1], self._chunk_size):
-            e = min(s + self._chunk_size, x.shape[1])
-            sl = x[:, s:e]
-            out_list.append(sl + self.ffn(self.norm(sl)))
-        return torch.cat(out_list, dim=1)
+            return x + self.ffn(self.norm(x))  # (b, l, l, d_model)
+
+        chunks: list[Tensor] = []  # each (b, l_chunk, l, d_model)
+        for start in range(0, x.shape[1], self._chunk_size):
+            end = min(start + self._chunk_size, x.shape[1])
+            chunk = x[:, start:end]  # (b, l_chunk, l, d_model)
+            chunks.append(
+                chunk + self.ffn(self.norm(chunk))
+            )  # (b, l_chunk, l, d_model)
+        return torch.cat(chunks, dim=1)  # (b, l, l, d_model)
 
