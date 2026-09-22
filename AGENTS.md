@@ -77,3 +77,5 @@ Apply these rules to NumPy, PyTorch, JAX, and similar array code:
 ## Completion standard
 
 For implementation or refactoring work, report the scope inspected, files changed, what became clearer, the baseline and final verification commands and outcomes, and any pre-existing failures or unverified behavior. State any narrow exception where correctness, tests, repository constraints, or the user's request required retaining complexity.
+
+Maintain agent instructions only in AGENTS.md. Treat AGENTS.md as the canonical, cumulative source of repository guidance; do not create or expand separate CLAUDE.md guidance. Preserve existing information when updating this file.
